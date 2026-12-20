@@ -1,0 +1,10 @@
+# Install on YOUR PC, in Python 3.10, 3.11 or 3.12 (Windows or Linux):
+#   pip install -r requirements.txt
+carla==0.9.16
+numpy<2.0.0
+pygame
+matplotlib
+Pillow
+networkx
+shapely
+future

@@ -1,0 +1,6 @@
+# generated at run time
+carla_remote/logs/
+carla_remote/web/.restart
+__pycache__/
+*.pyc
+*.log
