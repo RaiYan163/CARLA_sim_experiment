@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Watch and drive CARLA from a web browser.
+"""Watch and drive CARLA from a web browser, with a live dashboard.
 
 Runs on the SERVER next to CARLA. It connects to CARLA, spawns a car (plus some
-traffic) and a camera, and serves a web page that shows the camera as live
-video. The keyboard in the browser drives the car. Open the page on your PC
-through an SSH tunnel (see ../README.md).
+traffic) and a camera, and serves a web page (dashboard.html) that shows the
+camera as live video next to the car's status and a minimap. The keyboard
+drives the car; the mouse looks around. Open the page on your PC through an
+SSH tunnel (see ../README.md).
 
     python carla_web.py                      # defaults: CARLA 127.0.0.1:2000, web port 8765
     python carla_web.py --traffic 40 --width 1280 --height 720
@@ -33,20 +34,45 @@ try:
 except ImportError:
     sys.exit("The 'carla' package is missing. Run this inside the conda env:  conda activate carla")
 
-# camera position relative to the car: (x forward, y right, z up, pitch down, attachment)
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Camera presets. An "orbit" camera circles the car (yaw / pitch above the horizon / distance).
+# A "look" camera sits at the driver's seat and turns on the spot (yaw / pitch).
 VIEWS = {
-    "chase": (-6.5, 0.0, 2.8, -12.0, carla.AttachmentType.SpringArm),
-    "hood": (0.9, 0.0, 1.3, 0.0, carla.AttachmentType.Rigid),
-    "top": (0.0, 0.0, 28.0, -90.0, carla.AttachmentType.Rigid),
+    "chase": {"mode": "orbit", "yaw": 0.0, "pitch": 14.0, "dist": 6.5, "fov": 90},
+    "hood": {"mode": "look", "yaw": 0.0, "pitch": 0.0, "dist": 0.0, "fov": 100},
+    "top": {"mode": "orbit", "yaw": 0.0, "pitch": 90.0, "dist": 28.0, "fov": 90},
 }
 EGO_BLUEPRINT = "vehicle.tesla.model3"
 RESTART_EXIT_CODE = 75  # tells supervise.sh to relaunch me on another map
-RESTART_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".restart")
+RESTART_FILE = os.path.join(HERE, ".restart")
 CONTROL_TIMEOUT = 2.0  # seconds without browser input before the car brakes
+NEARBY_METERS = 30.0  # "nearby cars" radius on the dashboard
+ROAD_SPACING = 2.5  # meters between lane-centre points sent for the minimap
 
 
 def short_map(name):
     return name.split("/")[-1]
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def default_look(view):
+    return {k: VIEWS[view][k] for k in ("yaw", "pitch", "dist")}
+
+
+def camera_transform(view, look):
+    """Camera position relative to the car for a view and a (yaw, pitch, dist) look state."""
+    yaw, pitch, dist = look["yaw"], look["pitch"], look["dist"]
+    if VIEWS[view]["mode"] == "look":
+        return carla.Transform(carla.Location(x=0.9, y=0.0, z=1.3), carla.Rotation(pitch=pitch, yaw=yaw))
+    p, t = math.radians(pitch), math.radians(yaw)
+    loc = carla.Location(x=-dist * math.cos(p) * math.cos(t),
+                         y=-dist * math.cos(p) * math.sin(t),
+                         z=1.3 + dist * math.sin(p))
+    return carla.Transform(loc, carla.Rotation(pitch=-pitch, yaw=yaw))  # always aimed at the car
 
 
 class Shared:
@@ -60,7 +86,12 @@ class Shared:
         self.control = {"throttle": 0.0, "steer": 0.0, "brake": 0.0, "hand": False, "reverse": False}
         self.control_time = 0.0
         self.commands = queue.Queue()
+        self.look_request = None  # latest camera look from the browser (newest wins)
         self.status = {"loading": True}
+        self.roads = {"map": None, "points": []}
+        self.collisions = 0
+        self.last_collision = None  # (what was hit, time)
+        self.started = time.time()
         self.stop = threading.Event()
         self.restart_map = None  # set when the browser asks for another map
 
@@ -77,10 +108,15 @@ class Sim:
         self.tm = None
         self.ego = None
         self.camera = None
+        self.collision = None
         self.traffic = []
         self.view = args.view
+        self.look = default_look(self.view)
         self.weather = args.weather
         self.autopilot = False
+        self.map_name = ""
+        self.slow = {}  # values refreshed a few times a second only (cost one server call each)
+        self.slow_t = 0.0
         self.map_names = sorted(m for m in (short_map(x) for x in self.client.get_available_maps())
                                 if m.startswith("Town"))
         self.weather_names = sorted(
@@ -102,12 +138,27 @@ class Sim:
             settings.fixed_delta_seconds = None
             world.apply_settings(settings)
         self.world = world
+        self.map_name = short_map(world.get_map().name)
         self.tm = self.client.get_trafficmanager(self.args.tm_port)
         self.tm.set_global_distance_to_leading_vehicle(2.5)
         if self.weather in self.weather_names:
             world.set_weather(getattr(carla.WeatherParameters, self.weather))
+        S.collisions, S.last_collision = 0, None
         self.spawn_ego_and_traffic()
+        self.build_roads()
         S.status = dict(S.status, loading=False)
+
+    def build_roads(self):
+        """Lane-centre points of the map, drawn as the minimap background (sent once per map)."""
+        if S.roads["map"] == self.map_name:
+            return
+        flat = []
+        for wp in self.world.get_map().generate_waypoints(ROAD_SPACING):
+            if wp.lane_type == carla.LaneType.Driving:
+                loc = wp.transform.location
+                flat += [round(loc.x, 1), round(loc.y, 1)]
+        S.roads = {"map": self.map_name, "points": flat}
+        print(f"Minimap: {len(flat) // 2} road points for {self.map_name}.", flush=True)
 
     def remove_stale(self, world):
         """Remove cars/cameras left behind by an earlier viewer that crashed (CARLA keeps them)."""
@@ -116,8 +167,8 @@ class Sim:
         if not stale:
             return
         ids = {a.id for a in stale}
-        cams = [c for c in world.get_actors().filter("sensor.camera.rgb") if c.parent and c.parent.id in ids]
-        print(f"Removing {len(stale)} cars and {len(cams)} cameras left over from an earlier run.", flush=True)
+        cams = [c for c in world.get_actors().filter("sensor.*") if c.parent and c.parent.id in ids]
+        print(f"Removing {len(stale)} cars and {len(cams)} sensors left over from an earlier run.", flush=True)
         self.client.apply_batch_sync([carla.command.SetAutopilot(a.id, False, self.args.tm_port) for a in stale], True)
         time.sleep(0.5)
         self.client.apply_batch_sync([carla.command.DestroyActor(a.id) for a in cams + stale], True)
@@ -139,6 +190,7 @@ class Sim:
             raise RuntimeError("could not spawn the car: no free spawn point")
         self.autopilot = False
         self.make_camera()
+        self.make_collision_sensor()
 
         if self.args.traffic > 0:
             cars = [b for b in lib.filter("vehicle.*") if int(b.get_attribute("number_of_wheels")) == 4]
@@ -160,15 +212,24 @@ class Sim:
             self.camera.stop()
             self.camera.destroy()
             self.camera = None
-        x, y, z, pitch, attach = VIEWS[self.view]
         bp = self.world.get_blueprint_library().find("sensor.camera.rgb")
         bp.set_attribute("image_size_x", str(self.args.width))
         bp.set_attribute("image_size_y", str(self.args.height))
-        bp.set_attribute("fov", "100" if self.view == "hood" else "90")
+        bp.set_attribute("fov", str(VIEWS[self.view]["fov"]))
         bp.set_attribute("sensor_tick", f"{1.0 / self.args.fps:.4f}")
-        tf = carla.Transform(carla.Location(x=x, y=y, z=z), carla.Rotation(pitch=pitch))
-        self.camera = self.world.spawn_actor(bp, tf, attach_to=self.ego, attachment_type=attach)
+        tf = camera_transform(self.view, self.look)
+        self.camera = self.world.spawn_actor(bp, tf, attach_to=self.ego, attachment_type=carla.AttachmentType.Rigid)
         self.camera.listen(self.on_image)
+
+    def make_collision_sensor(self):
+        bp = self.world.get_blueprint_library().find("sensor.other.collision")
+        self.collision = self.world.spawn_actor(bp, carla.Transform(), attach_to=self.ego)
+        self.collision.listen(self.on_collision)
+
+    def on_collision(self, event):
+        S.collisions += 1
+        other = event.other_actor.type_id if event.other_actor is not None else "something"
+        S.last_collision = (other, time.time())
 
     def on_image(self, image):
         arr = np.frombuffer(image.raw_data, dtype=np.uint8).reshape((image.height, image.width, 4))
@@ -183,8 +244,9 @@ class Sim:
 
     def teardown(self):
         try:
-            if self.camera:
-                self.camera.stop()
+            for sensor in (self.camera, self.collision):
+                if sensor:
+                    sensor.stop()
             drivers = self.traffic + ([self.ego.id] if self.ego is not None else [])
             if drivers:
                 # Take the cars off the Traffic Manager BEFORE destroying them. Otherwise its
@@ -192,24 +254,48 @@ class Sim:
                 self.client.apply_batch_sync(
                     [carla.command.SetAutopilot(i, False, self.args.tm_port) for i in drivers], True)
                 time.sleep(0.5)
-            ids = [a.id for a in (self.camera, self.ego) if a is not None] + self.traffic
+            ids = [a.id for a in (self.camera, self.collision, self.ego) if a is not None] + self.traffic
             if ids:
                 self.client.apply_batch_sync([carla.command.DestroyActor(i) for i in ids], True)
         except RuntimeError as err:
             print(f"(cleanup: {err})", flush=True)
-        self.camera = self.ego = None
+        self.camera = self.collision = self.ego = None
         self.traffic = []
 
     # ---- commands from the browser ----
+    def set_view(self, name):
+        self.view = name
+        self.look = default_look(name)
+        self.make_camera()
+
+    def set_look(self, req):
+        """Turn / zoom the camera. req has yaw, pitch, dist (degrees / meters); invalid parts are ignored."""
+        try:
+            yaw = float(req.get("yaw", self.look["yaw"]))
+            pitch = float(req.get("pitch", self.look["pitch"]))
+            dist = float(req.get("dist", self.look["dist"]))
+        except (TypeError, ValueError):
+            return
+        if VIEWS[self.view]["mode"] == "orbit":
+            yaw = (yaw + 180.0) % 360.0 - 180.0
+            pitch, dist = clamp(pitch, 3.0, 90.0), clamp(dist, 3.0, 80.0)
+        else:
+            yaw, pitch, dist = clamp(yaw, -150.0, 150.0), clamp(pitch, -60.0, 60.0), 0.0
+        self.look = {"yaw": yaw, "pitch": pitch, "dist": dist}
+        if self.camera:
+            # on an attached camera this moves it relative to the car
+            self.camera.set_transform(camera_transform(self.view, self.look))
+
     def handle(self, cmd):
         action, value = cmd.get("action"), cmd.get("value")
         if action == "view" and value in VIEWS:
-            self.view = value
-            self.make_camera()
+            self.set_view(value)
         elif action == "next_view":
             names = list(VIEWS)
-            self.view = names[(names.index(self.view) + 1) % len(names)]
-            self.make_camera()
+            self.set_view(names[(names.index(self.view) + 1) % len(names)])
+        elif action == "reset_view":
+            self.look = default_look(self.view)
+            self.set_look(self.look)
         elif action == "weather" and value in self.weather_names:
             self.weather = value
             self.world.set_weather(getattr(carla.WeatherParameters, value))
@@ -243,22 +329,73 @@ class Sim:
             ctl.reverse = bool(c["reverse"])
         self.ego.apply_control(ctl)
 
+    def refresh_slow(self, location):
+        """Values that cost a server call each: refreshed 4 times a second, not every loop."""
+        now = time.time()
+        if now - self.slow_t < 0.25:
+            return
+        self.slow_t = now
+        wp = self.world.get_map().get_waypoint(location)
+        at_light = self.ego.is_at_traffic_light()
+        self.slow = {
+            "speed_limit": round(self.ego.get_speed_limit()),
+            "light": str(self.ego.get_traffic_light_state()).split(".")[-1] if at_light else None,
+            "road": wp.road_id,
+            "lane": wp.lane_id,
+            "junction": bool(wp.is_junction),
+        }
+
     def publish_status(self, fps):
-        v = self.ego.get_velocity()
-        S.status = {
+        snap = self.world.get_snapshot()
+        mine = snap.find(self.ego.id)
+        tf = mine.get_transform() if mine else self.ego.get_transform()
+        v = mine.get_velocity() if mine else self.ego.get_velocity()
+        a = mine.get_acceleration() if mine else self.ego.get_acceleration()
+        self.refresh_slow(tf.location)
+        ctl = self.ego.get_control()
+
+        cars, nearby = [], 0
+        for actor_id in self.traffic:
+            other = snap.find(actor_id)
+            if other is None:
+                continue
+            p = other.get_transform().location
+            cars.append([round(p.x, 1), round(p.y, 1)])
+            if math.hypot(p.x - tf.location.x, p.y - tf.location.y) <= NEARBY_METERS:
+                nearby += 1
+
+        hit = None
+        if S.last_collision:
+            hit = {"with": S.last_collision[0], "ago": round(time.time() - S.last_collision[1])}
+
+        S.status = dict(self.slow, **{
             "loading": False,
             "speed_kmh": round(3.6 * math.sqrt(v.x ** 2 + v.y ** 2 + v.z ** 2)),
+            "accel": round(math.sqrt(a.x ** 2 + a.y ** 2 + a.z ** 2), 1),
+            "heading": round(tf.rotation.yaw % 360),
+            "pos": {"x": round(tf.location.x, 1), "y": round(tf.location.y, 1), "z": round(tf.location.z, 1)},
+            "throttle": round(ctl.throttle, 2),
+            "brake": round(ctl.brake, 2),
+            "steer": round(ctl.steer, 2),
+            "reverse": bool(ctl.reverse),
             "view": self.view,
+            "mode": VIEWS[self.view]["mode"],
+            "look": self.look,
+            "views": list(VIEWS),
             "autopilot": self.autopilot,
-            "reverse": bool(S.control["reverse"]),
-            "map": short_map(self.world.get_map().name),
+            "map": self.map_name,
             "weather": self.weather,
             "fps": fps,
+            "uptime": round(time.time() - S.started),
             "traffic": len(self.traffic),
+            "nearby": nearby,
+            "collisions": S.collisions,
+            "last_collision": hit,
+            "ego": {"x": round(tf.location.x, 1), "y": round(tf.location.y, 1), "yaw": round(tf.rotation.yaw, 1)},
+            "cars": cars,
             "maps": self.map_names,
             "weathers": self.weather_names,
-            "views": list(VIEWS),
-        }
+        })
 
     def run(self):
         last_t, last_frames, fps = time.time(), 0, 0
@@ -271,6 +408,9 @@ class Sim:
             if not self.ego or not self.ego.is_alive:
                 self.setup(None)
             try:
+                req, S.look_request = S.look_request, None
+                if req is not None:
+                    self.set_look(req)
                 self.apply_control()
                 now = time.time()
                 if now - last_t >= 1.0:
@@ -300,9 +440,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/":
-            self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+            # read on every request, so edits to dashboard.html show up on a browser refresh
+            with open(os.path.join(HERE, "dashboard.html"), "rb") as f:
+                self._send(200, f.read(), "text/html; charset=utf-8")
         elif path == "/state":
             self._send(200, json.dumps(S.status).encode(), "application/json")
+        elif path == "/roads":
+            self._send(200, json.dumps(S.roads).encode(), "application/json")
         elif path == "/snapshot.jpg":
             with S.cond:
                 data = S.jpeg
@@ -324,6 +468,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/control":
             S.control = {k: data.get(k, S.control[k]) for k in S.control}
             S.control_time = time.time()
+        elif self.path == "/look":
+            S.look_request = data
         elif self.path == "/cmd":
             S.commands.put(data)
         else:
@@ -349,113 +495,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b"\r\n")
         except (BrokenPipeError, ConnectionResetError):
             pass
-
-
-PAGE = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>CARLA</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<style>
-  html,body{margin:0;height:100%;background:#0b0d10;color:#e6e8eb;font:14px system-ui,sans-serif}
-  #wrap{position:relative;display:flex;flex-direction:column;height:100%}
-  #stage{position:relative;flex:1;min-height:0;display:flex;align-items:center;justify-content:center;background:#000}
-  #v{max-width:100%;max-height:100%;object-fit:contain}
-  #hud{position:absolute;left:12px;top:12px;padding:8px 12px;border-radius:8px;background:rgba(0,0,0,.55);
-       font-variant-numeric:tabular-nums;line-height:1.5;pointer-events:none}
-  #speed{font-size:30px;font-weight:600}
-  #msg{position:absolute;inset:0;display:none;align-items:center;justify-content:center;font-size:20px;background:rgba(0,0,0,.6)}
-  #bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 12px;background:#14171c;border-top:1px solid #262b33}
-  select,button{background:#1d222a;color:inherit;border:1px solid #333a45;border-radius:6px;padding:5px 9px;font:inherit;cursor:pointer}
-  button:hover,select:hover{border-color:#5b8def}
-  button.on{background:#2b4a8a;border-color:#5b8def}
-  .help{margin-left:auto;color:#9aa3af;font-size:12px}
-  kbd{background:#252b34;border-radius:4px;padding:1px 5px;font-size:11px}
-</style></head><body><div id="wrap">
-  <div id="stage">
-    <img id="v" alt="CARLA view">
-    <div id="hud"><div id="speed">0 km/h</div><div id="info"></div></div>
-    <div id="msg">Loading ...</div>
-  </div>
-  <div id="bar">
-    <label>View <select id="view"></select></label>
-    <label>Weather <select id="weather"></select></label>
-    <label>Map <select id="map"></select></label>
-    <button id="auto">Autopilot (P)</button>
-    <button id="resp">New car (R)</button>
-    <button id="full">Fullscreen</button>
-    <span class="help"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / arrows drive &nbsp;
-      <kbd>Space</kbd> handbrake &nbsp;<kbd>Q</kbd> reverse &nbsp;<kbd>C</kbd> camera</span>
-  </div></div>
-<script>
-const $ = id => document.getElementById(id);
-const post = (url, obj) => fetch(url, {method:'POST', body: JSON.stringify(obj)}).catch(()=>{});
-const cmd = (action, value) => post('/cmd', {action, value});
-
-function connectStream(){ $('v').src = '/stream?' + Date.now(); }
-$('v').onerror = () => setTimeout(connectStream, 1000);
-connectStream();
-
-// ---- keyboard ----
-const down = {};
-let reverse = false, steer = 0;
-const norm = k => ({arrowup:'w', arrowdown:'s', arrowleft:'a', arrowright:'d'}[k] || k);
-addEventListener('keydown', e => {
-  if (e.target.tagName === 'SELECT' || e.ctrlKey || e.metaKey || e.altKey) return;
-  const k = norm(e.key.toLowerCase());
-  if ('wasd '.includes(k) && k.length === 1) e.preventDefault();
-  if (!e.repeat) {
-    if (k === 'q') reverse = !reverse;
-    if (k === 'p') cmd('autopilot');
-    if (k === 'c') cmd('next_view');
-    if (k === 'r') cmd('respawn');
-  }
-  down[k] = true;
-});
-addEventListener('keyup', e => { down[norm(e.key.toLowerCase())] = false; });
-addEventListener('blur', () => { for (const k in down) down[k] = false; });
-
-let busy = false;
-setInterval(() => {
-  const target = (down.d ? 1 : 0) - (down.a ? 1 : 0);
-  if (target) steer += Math.sign(target) * 0.12; else steer *= 0.5;
-  steer = Math.max(-0.7, Math.min(0.7, steer));
-  if (Math.abs(steer) < 0.02 && !target) steer = 0;
-  if (busy) return;
-  busy = true;
-  fetch('/control', {method:'POST', body: JSON.stringify({
-      throttle: down.w ? 1 : 0, steer, brake: down.s ? 1 : 0, hand: !!down[' '], reverse})})
-    .catch(()=>{}).finally(() => busy = false);
-}, 60);
-
-// ---- buttons and status ----
-$('auto').onclick = () => cmd('autopilot');
-$('resp').onclick = () => cmd('respawn');
-$('full').onclick = () => ($('stage').requestFullscreen && $('stage').requestFullscreen());
-for (const id of ['view', 'weather', 'map'])
-  $(id).onchange = e => { cmd(id, e.target.value); e.target.blur(); };
-
-function fill(sel, items, current){
-  if (sel.options.length !== items.length)
-    sel.replaceChildren(...items.map(i => new Option(i, i)));
-  if (document.activeElement !== sel) sel.value = current;
-}
-async function poll(){
-  try {
-    const s = await (await fetch('/state')).json();
-    $('msg').textContent = 'Loading ...';
-    $('msg').style.display = s.loading ? 'flex' : 'none';
-    if (!s.loading) {
-      $('speed').textContent = s.speed_kmh + ' km/h' + (reverse ? '  (R)' : '');
-      $('info').textContent = `${s.map} · ${s.weather} · ${s.fps} fps · ${s.traffic} other cars` +
-                              (s.autopilot ? ' · AUTOPILOT' : '');
-      $('auto').classList.toggle('on', s.autopilot);
-      fill($('view'), s.views, s.view); fill($('weather'), s.weathers, s.weather); fill($('map'), s.maps, s.map);
-    }
-  } catch (e) { $('msg').textContent = 'Reconnecting ... (a map change takes about 10 s)'; $('msg').style.display = 'flex'; }
-  setTimeout(poll, 500);
-}
-poll();
-</script></body></html>
-"""
 
 
 def main():

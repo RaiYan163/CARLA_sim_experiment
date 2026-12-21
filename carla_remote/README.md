@@ -50,13 +50,22 @@ then open http://localhost:8765.
 | `Space` | handbrake |
 | `Q` | reverse gear on/off (then `W` drives backwards) |
 | `P` | autopilot on/off |
-| `C` | next camera (chase / hood / top-down) |
+| `C` or `1` `2` `3` | next camera / chase / hood / top-down |
+| `V` | reset the camera angle |
+| `M` | mouse capture on/off (move the mouse to look, `Esc` to release) |
 | `R` | new car (also fixes a stuck or flipped car) |
 
-The bar at the bottom has dropdowns for **camera, weather and map**, and a
-fullscreen button. **Changing the map restarts the viewer and takes about
-10-20 seconds**; the page says "Reconnecting ..." and comes back by itself,
-keeping your weather and camera.
+**Look around with the mouse.** Hold the left button on the video and drag, like
+a video game: the chase and top-down cameras orbit the car, the hood camera turns
+your head. Scroll to zoom, double-click to reset. The *Camera* card on the right
+has sliders for the same thing.
+
+**The dashboard** next to the video shows: speed gauge with the speed limit,
+throttle / brake / steering, traffic light, position, heading, road and lane,
+nearby cars, collisions, a rotating minimap (click it to change range), and
+the video frame rate. Weather and map are dropdowns in the *Scene* card.
+**Changing the map restarts the viewer and takes about 10-20 seconds**; the page
+says "Reconnecting ..." and comes back by itself, keeping your weather and camera.
 
 The car brakes by itself if the browser stops sending input for 2 seconds
 (closed laptop, lost connection), so it never drives off alone.
@@ -99,7 +108,8 @@ or quality if it stutters through the tunnel.
 | `status.sh` | what's running, ports, GPU, last log lines (`--test` also checks a camera) |
 | `start_server.sh` / `stop_server.sh` | start / stop only CARLA (headless, in tmux) |
 | `config.env` | all settings in one place |
-| `web/carla_web.py` | the viewer: serves the page + video, drives the car |
+| `web/carla_web.py` | the viewer: serves the page + video, drives the car, collects the status |
+| `web/dashboard.html` | the page itself (dashboard, mouse look, minimap); edit it and refresh the browser |
 | `web/supervise.sh` | restarts the viewer after a map change or a crash |
 | `setup_env.sh` | one-time: creates the `carla` conda env (already done) |
 | `client/watch.sh`, `watch.bat` | **for your PC:** tunnel + browser + start/stop |

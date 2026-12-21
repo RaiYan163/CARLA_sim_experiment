@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>CARLA dashboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root{--bg:#0b0d10;--panel:#101318;--card:#171b21;--line:#262c35;--txt:#e6e8eb;--dim:#8b94a1;
+        --acc:#5b8def;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--txt);font:13px/1.4 system-ui,-apple-system,sans-serif}
+  #app{display:flex;flex-direction:column;height:100%}
+
+  /* top bar */
+  header{display:flex;align-items:center;gap:10px;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--line)}
+  header h1{font-size:15px;margin:0 8px 0 0;font-weight:650;letter-spacing:.3px}
+  .pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:99px;background:#1d222a;color:var(--dim);font-size:12px}
+  .pill i{width:8px;height:8px;border-radius:50%;background:var(--bad)}
+  .pill.live i{background:var(--ok)}
+  .pill.live{color:var(--txt)}
+  .spacer{flex:1}
+  button,select{background:#1d222a;color:inherit;border:1px solid #333a45;border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
+  button:hover,select:hover{border-color:var(--acc)}
+  button.on{background:#2b4a8a;border-color:var(--acc)}
+  kbd{background:#252b34;border-radius:4px;padding:0 5px;font-size:11px;color:var(--dim)}
+
+  main{flex:1;min-height:0;display:grid;grid-template-columns:1fr 340px}
+  @media (max-width:900px){main{grid-template-columns:1fr;grid-template-rows:60vh 1fr;overflow:auto}}
+
+  /* video stage */
+  #stage{position:relative;background:#000;overflow:hidden;cursor:grab;touch-action:none;user-select:none}
+  #stage.drag{cursor:grabbing}
+  #stage.locked{cursor:none}
+  #v{width:100%;height:100%;object-fit:contain;display:block;-webkit-user-drag:none;pointer-events:none}
+  .ov{position:absolute;pointer-events:none}
+  .chips{left:12px;top:12px;display:flex;gap:6px;pointer-events:auto}
+  .chips button{background:rgba(0,0,0,.55);backdrop-filter:blur(4px)}
+  #signs{right:12px;top:12px;display:flex;gap:10px;align-items:center}
+  .limit{width:44px;height:44px;border-radius:50%;background:#fff;border:5px solid #d6262b;color:#111;
+         font-weight:700;display:none;align-items:center;justify-content:center;font-size:16px}
+  .light{width:20px;height:50px;border-radius:10px;background:rgba(0,0,0,.6);display:none;flex-direction:column;
+         align-items:center;justify-content:space-around;padding:4px 0}
+  .light b{width:12px;height:12px;border-radius:50%;background:#333}
+  .light.Red b:nth-child(1){background:#ff3b30;box-shadow:0 0 8px #ff3b30}
+  .light.Yellow b:nth-child(2){background:#ffcc00;box-shadow:0 0 8px #ffcc00}
+  .light.Green b:nth-child(3){background:#30d158;box-shadow:0 0 8px #30d158}
+  #hint{left:12px;top:56px;color:#cdd3db;font-size:12px;background:rgba(0,0,0,.5);padding:6px 10px;border-radius:8px;
+        transition:opacity .6s;max-width:min(320px,calc(100% - 24px))}
+  #hint.gone{opacity:0}
+  #msg{inset:0;display:none;align-items:center;justify-content:center;font-size:20px;background:rgba(0,0,0,.65)}
+
+  #hudspeed{left:50%;bottom:12px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:2px}
+  #hudspeed .row{display:flex;align-items:flex-end;gap:12px}
+  .vbar{width:9px;height:76px;background:rgba(255,255,255,.14);border-radius:5px;position:relative;overflow:hidden}
+  .vbar i{position:absolute;left:0;right:0;bottom:0;height:0;background:var(--ok)}
+  .vbar.brk i{background:var(--bad)}
+  #gauge{filter:drop-shadow(0 2px 6px rgba(0,0,0,.7))}
+  #gauge circle{fill:none;stroke-width:8;stroke-linecap:round}
+  #gauge .trk{stroke:rgba(255,255,255,.16)}
+  #gauge .val{stroke:var(--acc);transition:stroke-dasharray .15s}
+  #gauge .num{font:700 34px system-ui;fill:#fff;text-anchor:middle}
+  #gauge .unit{font:12px system-ui;fill:#b9c0ca;text-anchor:middle}
+  #gauge .gear{font:700 14px system-ui;fill:var(--ok);text-anchor:middle}
+  #steer{width:120px;height:6px;border-radius:3px;background:rgba(255,255,255,.14);position:relative}
+  #steer i{position:absolute;top:-3px;width:12px;height:12px;border-radius:50%;background:#fff;left:calc(50% - 6px)}
+  #autoBadge{display:none;background:var(--acc);color:#fff;font-weight:650;font-size:11px;padding:2px 9px;border-radius:99px}
+
+  /* side panel */
+  aside{background:var(--panel);border-left:1px solid var(--line);overflow:auto;padding:10px;display:flex;flex-direction:column;gap:10px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+  .card h2{margin:0 0 8px;font-size:11px;font-weight:650;letter-spacing:.8px;text-transform:uppercase;color:var(--dim)}
+  dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin:0}
+  dt{color:var(--dim)}
+  dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}
+  .big{font-size:22px;font-weight:650}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#444}
+  .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+  #mm{width:100%;aspect-ratio:1;display:block;border-radius:8px;background:#0c0f13;cursor:pointer}
+  .rng{display:grid;grid-template-columns:48px 1fr 46px;align-items:center;gap:8px;margin:6px 0}
+  .rng label{color:var(--dim)} .rng span{text-align:right;font-variant-numeric:tabular-nums}
+  input[type=range]{width:100%;accent-color:var(--acc)}
+  .btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+  .field{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:5px 0}
+  .field select{flex:1;max-width:190px}
+</style></head><body><div id="app">
+
+<header>
+  <h1>CARLA dashboard</h1>
+  <span class="pill" id="conn"><i></i><span id="connText">Connecting</span></span>
+  <span class="spacer"></span>
+  <button id="auto">Autopilot <kbd>P</kbd></button>
+  <button id="resp">New car <kbd>R</kbd></button>
+  <button id="full">Fullscreen</button>
+</header>
+
+<main>
+  <section id="stage">
+    <img id="v" alt="CARLA camera">
+
+    <div class="ov chips" id="chips"></div>
+
+    <div class="ov" id="signs">
+      <div class="light" id="light"><b></b><b></b><b></b></div>
+      <div class="limit" id="limit">50</div>
+    </div>
+
+    <div class="ov" id="hudspeed">
+      <span id="autoBadge">AUTOPILOT</span>
+      <div class="row">
+        <div class="vbar"><i id="thr"></i></div>
+        <svg id="gauge" viewBox="0 0 140 140" width="150" height="150">
+          <circle class="trk" cx="70" cy="70" r="56" transform="rotate(150 70 70)" stroke-dasharray="234.6 352"/>
+          <circle class="val" id="gval" cx="70" cy="70" r="56" transform="rotate(150 70 70)" stroke-dasharray="0 352"/>
+          <line id="gmark" stroke="#fff" stroke-width="3" x1="0" y1="0" x2="0" y2="0" visibility="hidden"/>
+          <text class="num" id="gnum" x="70" y="78">0</text>
+          <text class="unit" x="70" y="96">km/h</text>
+          <text class="gear" id="ggear" x="70" y="118">D</text>
+        </svg>
+        <div class="vbar brk"><i id="brk"></i></div>
+      </div>
+      <div id="steer"><i id="steerdot"></i></div>
+    </div>
+
+    <div class="ov" id="hint">Drag to look around &middot; scroll to zoom &middot; double-click to reset &middot;
+      <kbd>M</kbd> mouse capture (Esc to release)</div>
+    <div class="ov" id="msg">Loading ...</div>
+  </section>
+
+  <aside>
+    <div class="card">
+      <h2>Vehicle</h2>
+      <dl>
+        <dt>Speed</dt><dd class="big" id="vSpeed">0 km/h</dd>
+        <dt>Speed limit</dt><dd id="vLimit">&ndash;</dd>
+        <dt>Acceleration</dt><dd id="vAcc">&ndash;</dd>
+        <dt>Heading</dt><dd id="vHead">&ndash;</dd>
+        <dt>Position</dt><dd id="vPos">&ndash;</dd>
+        <dt>Road / lane</dt><dd id="vRoad">&ndash;</dd>
+        <dt>Driving mode</dt><dd id="vMode">Manual</dd>
+      </dl>
+    </div>
+
+    <div class="card">
+      <h2>Surroundings</h2>
+      <dl>
+        <dt>Traffic light</dt><dd id="sLight">&ndash;</dd>
+        <dt>Cars within 30 m</dt><dd id="sNear">0</dd>
+        <dt>Cars in world</dt><dd id="sTraffic">0</dd>
+        <dt>Collisions</dt><dd id="sHit">0</dd>
+      </dl>
+    </div>
+
+    <div class="card">
+      <h2>Minimap <span style="font-weight:400;text-transform:none;letter-spacing:0">(click to change range)</span></h2>
+      <canvas id="mm"></canvas>
+    </div>
+
+    <div class="card">
+      <h2>Camera</h2>
+      <div class="rng"><label>Turn</label><input type="range" id="rYaw" min="-180" max="180" step="1"><span id="vYaw"></span></div>
+      <div class="rng"><label>Tilt</label><input type="range" id="rPitch" min="3" max="90" step="1"><span id="vPitch"></span></div>
+      <div class="rng" id="zoomRow"><label>Zoom</label><input type="range" id="rDist" min="3" max="80" step="0.5"><span id="vDist"></span></div>
+      <div class="btns">
+        <button id="reset">Reset view <kbd>V</kbd></button>
+        <button id="mlock">Mouse capture <kbd>M</kbd></button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Scene</h2>
+      <div class="field"><label>Weather</label><select id="weather"></select></div>
+      <div class="field"><label>Map</label><select id="map"></select></div>
+    </div>
+
+    <div class="card">
+      <h2>System</h2>
+      <dl>
+        <dt>Video</dt><dd id="yFps">&ndash;</dd>
+        <dt>Viewer up for</dt><dd id="yUp">&ndash;</dd>
+      </dl>
+    </div>
+
+    <div class="card">
+      <h2>Keys</h2>
+      <dl>
+        <dt><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / arrows</dt><dd>drive</dd>
+        <dt><kbd>Space</kbd></dt><dd>handbrake</dd>
+        <dt><kbd>Q</kbd></dt><dd>reverse on/off</dd>
+        <dt><kbd>P</kbd></dt><dd>autopilot</dd>
+        <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> / <kbd>C</kbd></dt><dd>camera</dd>
+        <dt><kbd>V</kbd></dt><dd>reset view</dd>
+        <dt><kbd>M</kbd></dt><dd>mouse capture</dd>
+        <dt><kbd>R</kbd></dt><dd>new car</dd>
+      </dl>
+    </div>
+  </aside>
+</main>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const post = (url, obj) => fetch(url, {method:'POST', body: JSON.stringify(obj)}).catch(()=>{});
+const cmd = (action, value) => post('/cmd', {action, value});
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const VIEW_LABEL = {chase:'Chase', hood:'Hood', top:'Top-down'};
+
+/* ---------- video ---------- */
+function connectStream(){ $('v').src = '/stream?' + Date.now(); }
+$('v').onerror = () => setTimeout(connectStream, 1000);
+connectStream();
+
+/* ---------- camera look (mouse, wheel, sliders) ---------- */
+let view = null, mode = 'orbit', look = {yaw:0, pitch:14, dist:6.5}, lookDirty = false, locked = false;
+
+function clampLook(){
+  if (mode === 'orbit') {
+    look.yaw = ((look.yaw + 180) % 360 + 360) % 360 - 180;
+    look.pitch = clamp(look.pitch, 3, 90);
+    look.dist = clamp(look.dist, 3, 80);
+  } else {
+    look.yaw = clamp(look.yaw, -150, 150);
+    look.pitch = clamp(look.pitch, -60, 60);
+  }
+}
+function showLook(){
+  $('rYaw').value = look.yaw; $('rPitch').value = look.pitch; $('rDist').value = look.dist;
+  $('vYaw').textContent = Math.round(look.yaw) + '\u00b0';
+  $('vPitch').textContent = Math.round(look.pitch) + '\u00b0';
+  $('vDist').textContent = look.dist.toFixed(1) + ' m';
+}
+function configureSliders(){
+  const orbit = mode === 'orbit';
+  $('rYaw').min = orbit ? -180 : -150;  $('rYaw').max = orbit ? 180 : 150;
+  $('rPitch').min = orbit ? 3 : -60;    $('rPitch').max = orbit ? 90 : 60;
+  $('zoomRow').style.display = orbit ? '' : 'none';
+}
+function changed(){ clampLook(); lookDirty = true; showLook(); hideHint(); }
+function drag(dx, dy){
+  const k = mode === 'orbit' ? 0.35 : 0.22;
+  look.yaw += dx * k;                       // mouse right: view turns right
+  // mouse up: view tilts up. Orbit camera: that means dropping lower; hood camera: looking higher.
+  look.pitch += dy * (mode === 'orbit' ? 0.3 : -0.22);
+  changed();
+}
+setInterval(() => { if (lookDirty) { lookDirty = false; post('/look', look); } }, 50);
+
+const stage = $('stage');
+stage.addEventListener('pointerdown', e => {
+  if (e.button !== 0 || e.target.closest('button')) return;
+  stage.classList.add('drag'); stage.setPointerCapture(e.pointerId); window.focus();
+});
+stage.addEventListener('pointermove', e => {
+  if (locked || stage.classList.contains('drag')) drag(e.movementX, e.movementY);
+});
+const endDrag = () => stage.classList.remove('drag');
+stage.addEventListener('pointerup', endDrag);
+stage.addEventListener('pointercancel', endDrag);
+stage.addEventListener('wheel', e => {
+  e.preventDefault();
+  if (mode !== 'orbit') return;
+  look.dist *= Math.exp(e.deltaY * 0.0015);
+  changed();
+}, {passive:false});
+stage.addEventListener('dblclick', e => { if (!e.target.closest('button')) cmd('reset_view'); });
+
+function toggleLock(){
+  if (document.pointerLockElement) document.exitPointerLock();
+  else stage.requestPointerLock && stage.requestPointerLock();
+}
+document.addEventListener('pointerlockchange', () => {
+  locked = document.pointerLockElement === stage;
+  stage.classList.toggle('locked', locked);
+  $('mlock').classList.toggle('on', locked);
+});
+$('mlock').onclick = toggleLock;
+$('reset').onclick = () => { cmd('reset_view'); };
+
+for (const [id, key] of [['rYaw','yaw'], ['rPitch','pitch'], ['rDist','dist']]) {
+  $(id).oninput = e => { look[key] = parseFloat(e.target.value); changed(); };
+  $(id).onchange = e => e.target.blur();   // give the keyboard back to driving
+}
+let hintTimer = setTimeout(hideHint, 12000);
+function hideHint(){ $('hint').classList.add('gone'); clearTimeout(hintTimer); }
+
+/* ---------- keyboard driving ---------- */
+const down = {};
+let reverse = false, steer = 0;
+const norm = k => ({arrowup:'w', arrowdown:'s', arrowleft:'a', arrowright:'d'}[k] || k);
+addEventListener('keydown', e => {
+  if (['SELECT','INPUT'].includes(e.target.tagName) || e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = norm(e.key.toLowerCase());
+  if (('wasd '.includes(k) && k.length === 1) || e.key.startsWith('Arrow')) e.preventDefault();
+  if (!e.repeat) {
+    if (k === 'q') reverse = !reverse;
+    if (k === 'p') cmd('autopilot');
+    if (k === 'c') cmd('next_view');
+    if (k === 'r') cmd('respawn');
+    if (k === 'v') cmd('reset_view');
+    if (k === 'm') toggleLock();
+    if (S && '123'.includes(k) && k.length === 1) cmd('view', S.views[+k - 1]);
+  }
+  down[k] = true;
+});
+addEventListener('keyup', e => { down[norm(e.key.toLowerCase())] = false; });
+addEventListener('blur', () => { for (const k in down) down[k] = false; });
+
+let busy = false;
+setInterval(() => {
+  const target = (down.d ? 1 : 0) - (down.a ? 1 : 0);
+  if (target) steer += Math.sign(target) * 0.12; else steer *= 0.5;
+  steer = clamp(steer, -0.7, 0.7);
+  if (Math.abs(steer) < 0.02 && !target) steer = 0;
+  if (busy) return;
+  busy = true;
+  fetch('/control', {method:'POST', body: JSON.stringify({
+      throttle: down.w ? 1 : 0, steer, brake: down.s ? 1 : 0, hand: !!down[' '], reverse})})
+    .catch(()=>{}).finally(() => busy = false);
+}, 60);
+
+/* ---------- buttons ---------- */
+$('auto').onclick = () => cmd('autopilot');
+$('resp').onclick = () => cmd('respawn');
+$('full').onclick = () => (stage.requestFullscreen && stage.requestFullscreen());
+for (const id of ['weather', 'map'])
+  $(id).onchange = e => { cmd(id, e.target.value); e.target.blur(); };
+
+function fill(sel, items, current){
+  if (sel.options.length !== items.length || items.some((v, i) => sel.options[i].value !== v))
+    sel.replaceChildren(...items.map(i => new Option(i, i)));
+  if (document.activeElement !== sel) sel.value = current;
+}
+function makeChips(views){
+  $('chips').replaceChildren(...views.map(v => {
+    const b = document.createElement('button');
+    b.textContent = VIEW_LABEL[v] || v; b.dataset.view = v;
+    b.onclick = () => cmd('view', v);
+    return b;
+  }));
+}
+
+/* ---------- gauge ---------- */
+const ARC = 234.6, GMAX = 140;
+function setGauge(speed, limit, s){
+  const f = clamp(speed / GMAX, 0, 1);
+  $('gval').setAttribute('stroke-dasharray', (ARC * f).toFixed(1) + ' 352');
+  $('gval').style.stroke = limit && speed > limit + 5 ? 'var(--bad)' : 'var(--acc)';
+  $('gnum').textContent = speed;
+  const g = $('ggear');
+  g.textContent = s.reverse ? 'R' : (speed < 1 && s.brake > 0.5 ? 'P' : 'D');
+  g.style.fill = s.reverse ? 'var(--warn)' : 'var(--ok)';
+  const m = $('gmark');
+  if (limit) {
+    const a = (150 + 240 * clamp(limit / GMAX, 0, 1)) * Math.PI / 180, c = Math.cos(a), n = Math.sin(a);
+    m.setAttribute('x1', 70 + 47 * c); m.setAttribute('y1', 70 + 47 * n);
+    m.setAttribute('x2', 70 + 65 * c); m.setAttribute('y2', 70 + 65 * n);
+    m.setAttribute('visibility', 'visible');
+  } else m.setAttribute('visibility', 'hidden');
+}
+
+/* ---------- minimap ---------- */
+const mm = $('mm'), mctx = mm.getContext('2d');
+let roads = [], roadsFor = null, ranges = [50, 100, 200], ri = 1;
+mm.onclick = () => { ri = (ri + 1) % ranges.length; if (S) drawMap(S); };
+async function loadRoads(map){
+  roadsFor = map;
+  try {
+    const r = await (await fetch('/roads')).json();
+    if (r.map === map) roads = r.points; else roadsFor = null;   // server not ready: ask again
+  } catch (e) { roadsFor = null; }
+}
+function drawMap(s){
+  const css = mm.clientWidth, dpr = devicePixelRatio || 1;
+  if (mm.width !== Math.round(css * dpr)) { mm.width = mm.height = Math.round(css * dpr); }
+  const W = mm.width, c = W / 2, range = ranges[ri], scale = c / range;
+  mctx.setTransform(1, 0, 0, 1, 0, 0);
+  mctx.fillStyle = '#0c0f13'; mctx.fillRect(0, 0, W, W);
+  const e = s.ego, yaw = e.yaw * Math.PI / 180, cs = Math.cos(yaw), sn = Math.sin(yaw);
+  const px = (x, y) => { const dx = x - e.x, dy = y - e.y; return [c + (-dx * sn + dy * cs) * scale, c - (dx * cs + dy * sn) * scale]; };
+  const d = Math.max(1.5, 1.6 * dpr);
+  mctx.fillStyle = '#39414d';
+  for (let i = 0; i < roads.length; i += 2) {
+    if (Math.abs(roads[i] - e.x) > range * 1.5 || Math.abs(roads[i + 1] - e.y) > range * 1.5) continue;
+    const [x, y] = px(roads[i], roads[i + 1]);
+    if (x > 0 && y > 0 && x < W && y < W) mctx.fillRect(x - d / 2, y - d / 2, d, d);
+  }
+  mctx.strokeStyle = '#1f2630'; mctx.lineWidth = 1;
+  for (const f of [0.5, 1]) { mctx.beginPath(); mctx.arc(c, c, c * f - 1, 0, 7); mctx.stroke(); }
+  mctx.fillStyle = '#e0a458';
+  for (const [x, y] of s.cars) {
+    const [mx, my] = px(x, y);
+    if (mx > 0 && my > 0 && mx < W && my < W) mctx.fillRect(mx - 2.5 * dpr, my - 2.5 * dpr, 5 * dpr, 5 * dpr);
+  }
+  mctx.fillStyle = '#4cd964'; mctx.beginPath();           // our car: arrow pointing up
+  mctx.moveTo(c, c - 9 * dpr); mctx.lineTo(c + 6 * dpr, c + 7 * dpr); mctx.lineTo(c, c + 3 * dpr); mctx.lineTo(c - 6 * dpr, c + 7 * dpr);
+  mctx.closePath(); mctx.fill();
+  mctx.fillStyle = '#8b94a1'; mctx.font = (11 * dpr) + 'px system-ui'; mctx.fillText(range + ' m', 8 * dpr, W - 8 * dpr);
+}
+
+/* ---------- status polling ---------- */
+let S = null, lastGood = 0;
+const fmtUp = t => t >= 3600 ? Math.floor(t / 3600) + 'h ' + Math.floor(t % 3600 / 60) + 'm' :
+                   t >= 60 ? Math.floor(t / 60) + 'm ' + (t % 60) + 's' : t + 's';
+function setLive(on, text){
+  $('conn').classList.toggle('live', on); $('connText').textContent = text;
+}
+function render(s){
+  if (s.view !== view) {                       // camera changed (key, button, or server restart)
+    const first = view === null;
+    view = s.view; mode = s.mode; look = {...s.look};
+    if (first || !s.views.every((v, i) => $('chips').children[i] && $('chips').children[i].dataset.view === v)) makeChips(s.views);
+    configureSliders(); showLook();
+    for (const b of $('chips').children) b.classList.toggle('on', b.dataset.view === view);
+  } else if (!lookDirty && !stage.classList.contains('drag') && !locked && document.activeElement.type !== 'range') {
+    look = {...s.look}; showLook();            // e.g. after "reset view"
+  }
+
+  setGauge(s.speed_kmh, s.speed_limit, s);
+  $('thr').style.height = (s.throttle * 100) + '%';
+  $('brk').style.height = (s.brake * 100) + '%';
+  $('steerdot').style.left = 'calc(' + (50 + s.steer * 50) + '% - 6px)';
+  $('autoBadge').style.display = s.autopilot ? 'inline-block' : 'none';
+  $('auto').classList.toggle('on', s.autopilot);
+
+  const lim = $('limit'); lim.style.display = s.speed_limit ? 'flex' : 'none'; lim.textContent = s.speed_limit;
+  const lt = $('light'); lt.className = 'light ' + (s.light || ''); lt.style.display = s.light ? 'flex' : 'none';
+
+  $('vSpeed').textContent = s.speed_kmh + ' km/h';
+  $('vLimit').textContent = s.speed_limit ? s.speed_limit + ' km/h' : '\u2013';
+  $('vLimit').className = s.speed_limit && s.speed_kmh > s.speed_limit + 5 ? 'bad' : '';
+  $('vAcc').textContent = s.accel + ' m/s\u00b2';
+  $('vHead').textContent = s.heading + '\u00b0';
+  $('vPos').textContent = `${s.pos.x}, ${s.pos.y}`;
+  $('vRoad').textContent = `${s.road} / ${s.lane}` + (s.junction ? ' (junction)' : '');
+  $('vMode').textContent = s.autopilot ? 'Autopilot' : 'Manual' + (s.reverse ? ' (reverse)' : '');
+
+  $('sLight').innerHTML = s.light ? `<span class="dot" style="background:var(--${{Red:'bad',Yellow:'warn',Green:'ok'}[s.light] || 'dim'})"></span>${s.light}` : 'none ahead';
+  $('sNear').textContent = s.nearby;
+  $('sTraffic').textContent = s.traffic;
+  $('sHit').innerHTML = s.collisions
+    ? `<span class="bad">${s.collisions}</span>` + (s.last_collision ? ` <span style="color:var(--dim)">(last: ${s.last_collision.with.split('.').slice(-2).join(' ')}, ${s.last_collision.ago}s ago)</span>` : '')
+    : '<span class="ok">0</span>';
+
+  $('yFps').textContent = `${s.fps} fps`;
+  $('yUp').textContent = fmtUp(s.uptime);
+  fill($('weather'), s.weathers, s.weather); fill($('map'), s.maps, s.map);
+
+  if (roadsFor !== s.map) loadRoads(s.map);
+  drawMap(s);
+}
+async function poll(){
+  try {
+    const s = await (await fetch('/state')).json();
+    if (s.loading || s.speed_kmh === undefined) {
+      $('msg').textContent = 'Loading ...'; $('msg').style.display = 'flex'; setLive(false, 'Loading');
+    } else {
+      S = s; lastGood = Date.now(); $('msg').style.display = 'none'; setLive(true, 'Live');
+      render(s);
+    }
+  } catch (e) {
+    $('msg').textContent = 'Reconnecting ... (a map change takes about 10 s)'; $('msg').style.display = 'flex';
+    setLive(false, 'Reconnecting');
+  }
+  setTimeout(poll, 150);
+}
+poll();
+</script></body></html>
