@@ -46,9 +46,10 @@ then open http://localhost:8765.
 
 | Key | Does |
 |---|---|
-| `W` `A` `S` `D` or arrows | throttle, steer left, brake, steer right |
+| `W` / `S` or up / down arrow | accelerate / brake (hold `S` after stopping to reverse) |
+| `A` `D` or left / right arrow | steer |
 | `Space` | handbrake |
-| `Q` | reverse gear on/off (then `W` drives backwards) |
+| `Q` | manual reverse gear on/off (`W` then drives backwards); rarely needed now |
 | `P` | autopilot on/off |
 | `C` or `1` `2` `3` | next camera / chase / hood / top-down |
 | `V` | reset the camera angle |

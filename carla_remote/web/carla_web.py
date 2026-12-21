@@ -59,6 +59,33 @@ def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
+STOP_SPEED = 0.5  # m/s: slower than this counts as stopped
+REVERSE_THROTTLE = 0.7
+
+
+def drive_inputs(throttle, brake, reverse_gear, fwd_speed):
+    """Turn the pressed keys into (throttle, brake, reverse) like a car game does.
+
+    W drives forward, S brakes while the car rolls forward and, once it has stopped,
+    drives backwards. Pressing the opposite key while rolling brakes first.
+    reverse_gear is the manual Q toggle: when on, W drives backwards and S brakes.
+    fwd_speed is the speed along the car's nose in m/s (negative = rolling backwards).
+    """
+    if reverse_gear:
+        return throttle, brake, True
+    if throttle > 0 and brake > 0:
+        return 0.0, 1.0, False  # both pressed: stop
+    if brake > 0:  # S
+        if fwd_speed > STOP_SPEED:
+            return 0.0, brake, False  # still rolling forward: brake
+        return REVERSE_THROTTLE, 0.0, True  # stopped or already backing up: reverse
+    if throttle > 0:  # W
+        if fwd_speed < -STOP_SPEED:
+            return 0.0, 1.0, True  # rolling backwards: brake before driving forward
+        return throttle, 0.0, False
+    return 0.0, 0.0, fwd_speed < -STOP_SPEED  # nothing pressed: coast
+
+
 def default_look(view):
     return {k: VIEWS[view][k] for k in ("yaw", "pitch", "dist")}
 
@@ -322,11 +349,15 @@ class Sim:
         if time.time() - S.control_time > CONTROL_TIMEOUT:
             ctl.brake = 1.0  # nobody is steering: do not drive away
         else:
-            ctl.throttle = max(0.0, min(1.0, float(c["throttle"])))
+            v = self.ego.get_velocity()
+            fwd = self.ego.get_transform().get_forward_vector()
+            fwd_speed = v.x * fwd.x + v.y * fwd.y + v.z * fwd.z
+            ctl.throttle, ctl.brake, ctl.reverse = drive_inputs(
+                max(0.0, min(1.0, float(c["throttle"]))),
+                max(0.0, min(1.0, float(c["brake"]))),
+                bool(c["reverse"]), fwd_speed)
             ctl.steer = max(-1.0, min(1.0, float(c["steer"])))
-            ctl.brake = max(0.0, min(1.0, float(c["brake"])))
             ctl.hand_brake = bool(c["hand"])
-            ctl.reverse = bool(c["reverse"])
         self.ego.apply_control(ctl)
 
     def refresh_slow(self, location):
