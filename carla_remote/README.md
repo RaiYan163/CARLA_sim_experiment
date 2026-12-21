@@ -81,6 +81,12 @@ A car brakes by itself if its browser stops sending input for 2 seconds
 (closed laptop, lost connection), so it never drives off alone. A player who
 is gone for 60 seconds is removed and their slot freed.
 
+### 3. Stop
+
+`./watch.sh stop` (or `watch.bat stop`) from your PC, or on the server
+`./stop_web.sh --all`. This removes the cars and frees the GPU. Without
+`--all`, `./stop_web.sh` stops only the viewer and leaves CARLA running.
+
 ## Playing together (up to 3 players)
 
 Every player opens the page and types a name; that's all. Each browser tab is
@@ -109,12 +115,6 @@ server could then drive (the join code is the only lock).
 **Cost per player** (measured on the Quadro RTX 6000): an extra camera adds well
 under 100 MB of VRAM (not measurable against CARLA's own ~7.7 GB), about half a CPU
 core for the video, and ~1.1 MB/s of bandwidth for that player.
-
-### 3. Stop
-
-`./watch.sh stop` (or `watch.bat stop`) from your PC, or on the server
-`./stop_web.sh --all`. This removes the cars and frees the GPU. Without
-`--all`, `./stop_web.sh` stops only the viewer and leaves CARLA running.
 
 ## Options
 
