@@ -1,30 +1,35 @@
 #!/usr/bin/env python3
-"""Watch and drive CARLA from a web browser, with a live dashboard.
+"""Play CARLA from a web browser: up to 3 players (by default) driving in the same world.
 
-Runs on the SERVER next to CARLA. It connects to CARLA, spawns a car (plus some
-traffic) and a camera, and serves a web page (dashboard.html) that shows the
-camera as live video next to the car's status and a minimap. The keyboard
-drives the car; the mouse looks around. Open the page on your PC through an
-SSH tunnel (see ../README.md).
+Runs on the SERVER next to CARLA. It connects to CARLA, spawns traffic (NPC cars driven
+by CARLA's Traffic Manager) and serves a web page (dashboard.html). Every browser that
+joins becomes a player: it gets its own car, its own camera as live video, its own
+controls and its own dashboard. All players share the world: they see each other's
+cars (with name tags), the traffic, the weather and the map.
 
     python carla_web.py                      # defaults: CARLA 127.0.0.1:2000, web port 8765
-    python carla_web.py --traffic 40 --width 1280 --height 720
+    python carla_web.py --max-players 3 --traffic 40
 
-The web server listens on 127.0.0.1 only, so it is reachable through the SSH
-tunnel and nowhere else. Stop it with Ctrl-C: it removes the cars it created.
+The web server listens on 127.0.0.1 only by default, so it is reachable through an SSH
+tunnel and nowhere else (see ../README.md for remote players). Set the environment
+variable CARLA_WEB_JOIN_CODE to ask players for a code before they can join.
+Stop it with Ctrl-C: it removes every car it created.
 """
 import argparse
+import hmac
 import io
 import json
 import math
 import os
 import queue
 import random
+import re
 import signal
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 from PIL import Image
@@ -43,12 +48,20 @@ VIEWS = {
     "hood": {"mode": "look", "yaw": 0.0, "pitch": 0.0, "dist": 0.0, "fov": 100},
     "top": {"mode": "orbit", "yaw": 0.0, "pitch": 90.0, "dist": 28.0, "fov": 90},
 }
-EGO_BLUEPRINT = "vehicle.tesla.model3"
+PLAYER_BLUEPRINT = "vehicle.tesla.model3"
+# one colour per player slot: CARLA paint ("r,g,b") and the same colour for the web page
+PLAYER_COLORS = [("230,57,70", "#e63946"), ("40,110,240", "#3b82f6"), ("30,180,90", "#22c55e"),
+                 ("245,180,0", "#f5b400"), ("150,80,220", "#9650dc"), ("240,120,30", "#f0781e")]
 RESTART_EXIT_CODE = 75  # tells supervise.sh to relaunch me on another map
 RESTART_FILE = os.path.join(HERE, ".restart")
-CONTROL_TIMEOUT = 2.0  # seconds without browser input before the car brakes
+CONTROL_TIMEOUT = 2.0  # seconds without input from a player before their car brakes
+PLAYER_TIMEOUT = 60.0  # seconds without any request from a player before their car is removed
 NEARBY_METERS = 30.0  # "nearby cars" radius on the dashboard
+TAG_METERS = 200.0  # name tags over other players' cars up to this distance
 ROAD_SPACING = 2.5  # meters between lane-centre points sent for the minimap
+STOP_SPEED = 0.5  # m/s: slower than this counts as stopped
+REVERSE_THROTTLE = 0.7
+PID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 
 def short_map(name):
@@ -57,10 +70,6 @@ def short_map(name):
 
 def clamp(v, lo, hi):
     return max(lo, min(hi, v))
-
-
-STOP_SPEED = 0.5  # m/s: slower than this counts as stopped
-REVERSE_THROTTLE = 0.7
 
 
 def drive_inputs(throttle, brake, reverse_gear, fwd_speed):
@@ -102,28 +111,87 @@ def camera_transform(view, look):
     return carla.Transform(loc, carla.Rotation(pitch=-pitch, yaw=yaw))  # always aimed at the car
 
 
-class Shared:
-    """State shared between the HTTP threads, the camera callback and the main loop."""
+def clean_name(raw, slot):
+    name = "".join(ch for ch in str(raw or "") if ch.isalnum() or ch in " _-.").strip()[:16]
+    return name or f"Player {slot + 1}"
+
+
+class Feed:
+    """One player's video: the newest JPEG frame and a condition to wait for the next one."""
 
     def __init__(self):
         self.cond = threading.Condition()
         self.jpeg = None
         self.frame_id = 0
         self.frames_total = 0
+        self.closed = False
+
+
+class Player:
+    def __init__(self, pid, name, slot, view):
+        self.pid, self.name, self.slot = pid, name, slot
+        self.paint, self.color = PLAYER_COLORS[slot % len(PLAYER_COLORS)]
+        self.feed = Feed()
+        self.ego = self.camera = self.collision = None
+        self.view = view
+        self.look = default_look(view)
+        self.look_request = None  # newest camera look from the browser (newest wins)
+        self.autopilot = False
         self.control = {"throttle": 0.0, "steer": 0.0, "brake": 0.0, "hand": False, "reverse": False}
         self.control_time = 0.0
-        self.commands = queue.Queue()
-        self.look_request = None  # latest camera look from the browser (newest wins)
-        self.status = {"loading": True}
-        self.roads = {"map": None, "points": []}
         self.collisions = 0
         self.last_collision = None  # (what was hit, time)
+        self.slow, self.slow_t = {}, 0.0  # values refreshed 4x a second (one server call each)
+        self.fps, self.fps_t, self.fps_frames = 0, time.time(), 0
+        self.status = {}
+        self.last_seen = time.time()
+        self.leaving = False
+        self.joined_at = time.time()
+
+
+class Shared:
+    """State shared between the HTTP threads, the camera callbacks and the main loop."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.players = {}  # pid -> Player
+        self.commands = queue.Queue()  # (pid, {"action": ..., "value": ...})
+        self.roads = {"map": None, "points": []}
+        self.world = {"loading": True}  # world-level status, also shown in the lobby
+        self.max_players = 3
+        self.join_code = ""
         self.started = time.time()
         self.stop = threading.Event()
-        self.restart_map = None  # set when the browser asks for another map
+        self.restart_map = None  # set when a player asks for another map
 
 
 S = Shared()
+
+
+def join(pid, name, code):
+    """Reserve a player slot. The main loop spawns the car. Returns (http code, reply)."""
+    if not PID_RE.match(pid or ""):
+        return 400, {"error": "bad player id"}
+    with S.lock:
+        p = S.players.get(pid)
+        if p:  # same browser tab again (e.g. a page reload): keep the car
+            p.last_seen, p.leaving = time.time(), False
+            return 200, {"ok": True, "name": p.name, "color": p.color}
+        if S.join_code and not hmac.compare_digest(str(code or ""), S.join_code):
+            return 403, {"error": "wrong join code"}
+        if S.world.get("loading"):
+            return 503, {"error": "the world is loading, try again in a few seconds"}
+        if len(S.players) >= S.max_players:
+            return 409, {"error": f"the game is full ({S.max_players} players)"}
+        slot = next(i for i in range(S.max_players + 1) if i not in {q.slot for q in S.players.values()})
+        taken = {q.name for q in S.players.values()}
+        name = clean_name(name, slot)
+        if name in taken:
+            name = f"{name[:13]} {slot + 1}"
+        p = Player(pid, name, slot, S.world.get("default_view", "chase"))
+        S.players[pid] = p
+    print(f"Player joined: {p.name} (slot {slot + 1}).", flush=True)
+    return 200, {"ok": True, "name": p.name, "color": p.color}
 
 
 class Sim:
@@ -133,26 +201,37 @@ class Sim:
         self.client.set_timeout(60.0)
         self.world = None
         self.tm = None
-        self.ego = None
-        self.camera = None
-        self.collision = None
         self.traffic = []
-        self.view = args.view
-        self.look = default_look(self.view)
         self.weather = args.weather
-        self.autopilot = False
         self.map_name = ""
-        self.slow = {}  # values refreshed a few times a second only (cost one server call each)
-        self.slow_t = 0.0
         self.map_names = sorted(m for m in (short_map(x) for x in self.client.get_available_maps())
                                 if m.startswith("Town"))
         self.weather_names = sorted(
             n for n in dir(carla.WeatherParameters)
             if n[0].isupper() and isinstance(getattr(carla.WeatherParameters, n), carla.WeatherParameters))
+        S.max_players = args.max_players
+        S.join_code = os.environ.get("CARLA_WEB_JOIN_CODE", "")
+        self.publish_world(loading=True)
 
-    # ---- building and tearing down the scene ----
+    def publish_world(self, loading=False):
+        with S.lock:
+            count = len(S.players)
+        S.world = {
+            "loading": loading,
+            "map": self.map_name,
+            "weather": self.weather,
+            "maps": self.map_names,
+            "weathers": self.weather_names,
+            "players": count,
+            "max_players": S.max_players,
+            "needs_code": bool(S.join_code),
+            "default_view": self.args.view,
+            "uptime": round(time.time() - S.started),
+        }
+
+    # ---- building and tearing down the world ----
     def setup(self, map_name=None):
-        S.status = dict(S.status, loading=True)
+        self.publish_world(loading=True)
         self.teardown()
         world = self.client.get_world()
         if map_name and short_map(world.get_map().name) != map_name:
@@ -170,10 +249,9 @@ class Sim:
         self.tm.set_global_distance_to_leading_vehicle(2.5)
         if self.weather in self.weather_names:
             world.set_weather(getattr(carla.WeatherParameters, self.weather))
-        S.collisions, S.last_collision = 0, None
-        self.spawn_ego_and_traffic()
+        self.spawn_traffic()
         self.build_roads()
-        S.status = dict(S.status, loading=False)
+        self.publish_world(loading=False)
 
     def build_roads(self):
         """Lane-centre points of the map, drawn as the minimap background (sent once per map)."""
@@ -188,268 +266,390 @@ class Sim:
         print(f"Minimap: {len(flat) // 2} road points for {self.map_name}.", flush=True)
 
     def remove_stale(self, world):
-        """Remove cars/cameras left behind by an earlier viewer that crashed (CARLA keeps them)."""
+        """Remove cars/sensors left behind by an earlier viewer that crashed (CARLA keeps them)."""
         stale = [a for a in world.get_actors().filter("vehicle.*")
-                 if a.attributes.get("role_name") in ("hero", "autopilot")]
+                 if a.attributes.get("role_name") in ("hero", "player", "autopilot")]
         if not stale:
             return
         ids = {a.id for a in stale}
-        cams = [c for c in world.get_actors().filter("sensor.*") if c.parent and c.parent.id in ids]
-        print(f"Removing {len(stale)} cars and {len(cams)} sensors left over from an earlier run.", flush=True)
+        sensors = [c for c in world.get_actors().filter("sensor.*") if c.parent and c.parent.id in ids]
+        print(f"Removing {len(stale)} cars and {len(sensors)} sensors left over from an earlier run.", flush=True)
         self.client.apply_batch_sync([carla.command.SetAutopilot(a.id, False, self.args.tm_port) for a in stale], True)
         time.sleep(0.5)
-        self.client.apply_batch_sync([carla.command.DestroyActor(a.id) for a in cams + stale], True)
+        self.client.apply_batch_sync([carla.command.DestroyActor(a.id) for a in sensors + stale], True)
 
-    def spawn_ego_and_traffic(self):
-        world = self.world
-        points = world.get_map().get_spawn_points()
+    def spawn_traffic(self):
+        if self.args.traffic <= 0:
+            return
+        lib = self.world.get_blueprint_library()
+        points = self.world.get_map().get_spawn_points()
         random.shuffle(points)
-        lib = world.get_blueprint_library()
-
-        bp = lib.find(EGO_BLUEPRINT)
-        bp.set_attribute("role_name", "hero")
-        for i, tf in enumerate(points):
-            self.ego = world.try_spawn_actor(bp, tf)
-            if self.ego:
-                points = points[i + 1:]
-                break
-        if not self.ego:
-            raise RuntimeError("could not spawn the car: no free spawn point")
-        self.autopilot = False
-        self.make_camera()
-        self.make_collision_sensor()
-
-        if self.args.traffic > 0:
-            cars = [b for b in lib.filter("vehicle.*") if int(b.get_attribute("number_of_wheels")) == 4]
-            batch = []
-            for tf in points[: self.args.traffic]:
-                b = random.choice(cars)
-                if b.has_attribute("color"):
-                    b.set_attribute("color", random.choice(b.get_attribute("color").recommended_values))
-                b.set_attribute("role_name", "autopilot")
-                batch.append(carla.command.SpawnActor(b, tf).then(
-                    carla.command.SetAutopilot(carla.command.FutureActor, True, self.args.tm_port)))
-            for res in self.client.apply_batch_sync(batch, True):
-                if not res.error:
-                    self.traffic.append(res.actor_id)
-            print(f"Spawned the car and {len(self.traffic)} traffic vehicles.", flush=True)
-
-    def make_camera(self):
-        if self.camera:
-            self.camera.stop()
-            self.camera.destroy()
-            self.camera = None
-        bp = self.world.get_blueprint_library().find("sensor.camera.rgb")
-        bp.set_attribute("image_size_x", str(self.args.width))
-        bp.set_attribute("image_size_y", str(self.args.height))
-        bp.set_attribute("fov", str(VIEWS[self.view]["fov"]))
-        bp.set_attribute("sensor_tick", f"{1.0 / self.args.fps:.4f}")
-        tf = camera_transform(self.view, self.look)
-        self.camera = self.world.spawn_actor(bp, tf, attach_to=self.ego, attachment_type=carla.AttachmentType.Rigid)
-        self.camera.listen(self.on_image)
-
-    def make_collision_sensor(self):
-        bp = self.world.get_blueprint_library().find("sensor.other.collision")
-        self.collision = self.world.spawn_actor(bp, carla.Transform(), attach_to=self.ego)
-        self.collision.listen(self.on_collision)
-
-    def on_collision(self, event):
-        S.collisions += 1
-        other = event.other_actor.type_id if event.other_actor is not None else "something"
-        S.last_collision = (other, time.time())
-
-    def on_image(self, image):
-        arr = np.frombuffer(image.raw_data, dtype=np.uint8).reshape((image.height, image.width, 4))
-        rgb = np.ascontiguousarray(arr[:, :, 2::-1])  # BGRA -> RGB
-        buf = io.BytesIO()
-        Image.fromarray(rgb).save(buf, "JPEG", quality=self.args.quality)
-        with S.cond:
-            S.jpeg = buf.getvalue()
-            S.frame_id += 1
-            S.frames_total += 1
-            S.cond.notify_all()
+        cars = [b for b in lib.filter("vehicle.*") if int(b.get_attribute("number_of_wheels")) == 4]
+        batch = []
+        for tf in points[: self.args.traffic]:
+            b = random.choice(cars)
+            if b.has_attribute("color"):
+                b.set_attribute("color", random.choice(b.get_attribute("color").recommended_values))
+            b.set_attribute("role_name", "autopilot")
+            batch.append(carla.command.SpawnActor(b, tf).then(
+                carla.command.SetAutopilot(carla.command.FutureActor, True, self.args.tm_port)))
+        for res in self.client.apply_batch_sync(batch, True):
+            if not res.error:
+                self.traffic.append(res.actor_id)
+        print(f"Spawned {len(self.traffic)} traffic cars (NPCs).", flush=True)
 
     def teardown(self):
+        """Remove every car and sensor this viewer created (players and traffic)."""
+        with S.lock:
+            players = list(S.players.values())
         try:
-            for sensor in (self.camera, self.collision):
-                if sensor:
-                    sensor.stop()
-            drivers = self.traffic + ([self.ego.id] if self.ego is not None else [])
+            for p in players:
+                for sensor in (p.camera, p.collision):
+                    if sensor:
+                        sensor.stop()
+            drivers = self.traffic + [p.ego.id for p in players if p.ego is not None]
             if drivers:
                 # Take the cars off the Traffic Manager BEFORE destroying them. Otherwise its
                 # background thread touches already-destroyed actors and aborts this whole process.
                 self.client.apply_batch_sync(
                     [carla.command.SetAutopilot(i, False, self.args.tm_port) for i in drivers], True)
                 time.sleep(0.5)
-            ids = [a.id for a in (self.camera, self.collision, self.ego) if a is not None] + self.traffic
+            ids = [a.id for p in players for a in (p.camera, p.collision, p.ego) if a is not None] + self.traffic
             if ids:
                 self.client.apply_batch_sync([carla.command.DestroyActor(i) for i in ids], True)
         except RuntimeError as err:
             print(f"(cleanup: {err})", flush=True)
-        self.camera = self.collision = self.ego = None
+        for p in players:
+            p.camera = p.collision = p.ego = None
         self.traffic = []
 
-    # ---- commands from the browser ----
-    def set_view(self, name):
-        self.view = name
-        self.look = default_look(name)
-        self.make_camera()
+    # ---- players ----
+    def spawn_points_for(self, p):
+        """Free spawn points, the ones near the other players first (so you can find each other)."""
+        points = list(self.world.get_map().get_spawn_points())
+        random.shuffle(points)
+        with S.lock:
+            others = [q.ego.get_transform().location for q in S.players.values()
+                      if q is not p and q.ego is not None]
+        if not others:
+            return points
+        ref = random.choice(others)
+        dist = lambda tf: math.hypot(tf.location.x - ref.x, tf.location.y - ref.y)
+        near = sorted((tf for tf in points if 12.0 < dist(tf) < 150.0), key=dist)[:10]
+        return near + points
 
-    def set_look(self, req):
-        """Turn / zoom the camera. req has yaw, pitch, dist (degrees / meters); invalid parts are ignored."""
+    def spawn_player(self, p):
+        bp = self.world.get_blueprint_library().find(PLAYER_BLUEPRINT)
+        bp.set_attribute("role_name", "player")
+        if bp.has_attribute("color"):
+            bp.set_attribute("color", p.paint)
+        for tf in self.spawn_points_for(p):
+            p.ego = self.world.try_spawn_actor(bp, tf)
+            if p.ego:
+                break
+        if not p.ego:
+            raise RuntimeError("could not spawn a car: no free spawn point")
+        p.autopilot = False
+        self.make_camera(p)
+        lib = self.world.get_blueprint_library()
+        p.collision = self.world.spawn_actor(lib.find("sensor.other.collision"), carla.Transform(), attach_to=p.ego)
+        p.collision.listen(lambda event, p=p: self.on_collision(p, event))
+        print(f"Spawned the car of {p.name}.", flush=True)
+
+    def destroy_player_actors(self, p):
         try:
-            yaw = float(req.get("yaw", self.look["yaw"]))
-            pitch = float(req.get("pitch", self.look["pitch"]))
-            dist = float(req.get("dist", self.look["dist"]))
-        except (TypeError, ValueError):
+            for sensor in (p.camera, p.collision):
+                if sensor:
+                    sensor.stop()
+            if p.ego is not None and p.autopilot:
+                self.client.apply_batch_sync([carla.command.SetAutopilot(p.ego.id, False, self.args.tm_port)], True)
+                time.sleep(0.3)  # see teardown(): the Traffic Manager must let go first
+            ids = [a.id for a in (p.camera, p.collision, p.ego) if a is not None]
+            if ids:
+                self.client.apply_batch_sync([carla.command.DestroyActor(i) for i in ids], True)
+        except RuntimeError as err:
+            print(f"(removing {p.name}: {err})", flush=True)
+        p.camera = p.collision = p.ego = None
+        p.autopilot = False
+
+    def remove_player(self, p):
+        with S.lock:
+            S.players.pop(p.pid, None)
+        self.destroy_player_actors(p)
+        with p.feed.cond:
+            p.feed.closed = True
+            p.feed.cond.notify_all()
+        print(f"Player left: {p.name}.", flush=True)
+
+    def make_camera(self, p):
+        if p.camera:
+            p.camera.stop()
+            p.camera.destroy()
+            p.camera = None
+        bp = self.world.get_blueprint_library().find("sensor.camera.rgb")
+        bp.set_attribute("image_size_x", str(self.args.width))
+        bp.set_attribute("image_size_y", str(self.args.height))
+        bp.set_attribute("fov", str(VIEWS[p.view]["fov"]))
+        bp.set_attribute("sensor_tick", f"{1.0 / self.args.fps:.4f}")
+        tf = camera_transform(p.view, p.look)
+        p.camera = self.world.spawn_actor(bp, tf, attach_to=p.ego, attachment_type=carla.AttachmentType.Rigid)
+        p.camera.listen(lambda image, p=p: self.on_image(p, image))
+
+    def on_image(self, p, image):
+        arr = np.frombuffer(image.raw_data, dtype=np.uint8).reshape((image.height, image.width, 4))
+        rgb = np.ascontiguousarray(arr[:, :, 2::-1])  # BGRA -> RGB
+        buf = io.BytesIO()
+        Image.fromarray(rgb).save(buf, "JPEG", quality=self.args.quality)
+        f = p.feed
+        with f.cond:
+            f.jpeg = buf.getvalue()
+            f.frame_id += 1
+            f.frames_total += 1
+            f.cond.notify_all()
+
+    def on_collision(self, p, event):
+        p.collisions += 1
+        other = event.other_actor
+        what = "something"
+        if other is not None:
+            with S.lock:
+                hit = [q.name for q in S.players.values() if q.ego is not None and q.ego.id == other.id]
+            what = f"player {hit[0]}" if hit else other.type_id
+        p.last_collision = (what, time.time())
+
+    # ---- commands from a player's browser ----
+    def set_view(self, p, name):
+        p.view = name
+        p.look = default_look(name)
+        self.make_camera(p)
+
+    def set_look(self, p, req):
+        """Turn / zoom a player's camera. req has yaw, pitch, dist; invalid parts are ignored."""
+        try:
+            yaw = float(req.get("yaw", p.look["yaw"]))
+            pitch = float(req.get("pitch", p.look["pitch"]))
+            dist = float(req.get("dist", p.look["dist"]))
+        except (TypeError, ValueError, AttributeError):
             return
-        if VIEWS[self.view]["mode"] == "orbit":
+        if VIEWS[p.view]["mode"] == "orbit":
             yaw = (yaw + 180.0) % 360.0 - 180.0
             pitch, dist = clamp(pitch, 3.0, 90.0), clamp(dist, 3.0, 80.0)
         else:
             yaw, pitch, dist = clamp(yaw, -150.0, 150.0), clamp(pitch, -60.0, 60.0), 0.0
-        self.look = {"yaw": yaw, "pitch": pitch, "dist": dist}
-        if self.camera:
+        p.look = {"yaw": yaw, "pitch": pitch, "dist": dist}
+        if p.camera:
             # on an attached camera this moves it relative to the car
-            self.camera.set_transform(camera_transform(self.view, self.look))
+            p.camera.set_transform(camera_transform(p.view, p.look))
 
-    def handle(self, cmd):
+    def handle(self, p, cmd):
         action, value = cmd.get("action"), cmd.get("value")
         if action == "view" and value in VIEWS:
-            self.set_view(value)
+            self.set_view(p, value)
         elif action == "next_view":
             names = list(VIEWS)
-            self.set_view(names[(names.index(self.view) + 1) % len(names)])
+            self.set_view(p, names[(names.index(p.view) + 1) % len(names)])
         elif action == "reset_view":
-            self.look = default_look(self.view)
-            self.set_look(self.look)
-        elif action == "weather" and value in self.weather_names:
+            self.set_look(p, default_look(p.view))
+        elif action == "respawn":
+            self.destroy_player_actors(p)
+            self.spawn_player(p)
+        elif action == "autopilot":
+            p.autopilot = (not p.autopilot) if value is None else bool(value)
+            p.ego.set_autopilot(p.autopilot, self.args.tm_port)
+        elif action == "weather" and value in self.weather_names:  # shared by everyone
             self.weather = value
             self.world.set_weather(getattr(carla.WeatherParameters, value))
-        elif action == "map" and value in self.map_names:
+            print(f"{p.name} changed the weather to {value}.", flush=True)
+        elif action == "map" and value in self.map_names:  # restarts the game for everyone
+            print(f"{p.name} asked for map {value}.", flush=True)
             if os.environ.get("CARLA_WEB_SUPERVISED") == "1":
                 # Loading a map while the Traffic Manager is active can crash the CARLA client
                 # library, so exit and let supervise.sh relaunch me on the new map (see main()).
-                S.status = dict(S.status, loading=True)
+                self.publish_world(loading=True)
                 S.restart_map = value
                 S.stop.set()
             else:
                 self.setup(value)
-        elif action == "respawn":
-            self.setup(None)
-        elif action == "autopilot":
-            self.autopilot = (not self.autopilot) if value is None else bool(value)
-            self.ego.set_autopilot(self.autopilot, self.args.tm_port)
 
-    def apply_control(self):
-        if self.autopilot:
+    def apply_control(self, p):
+        if p.autopilot:
             return
-        c = S.control
+        c = p.control
         ctl = carla.VehicleControl()
-        if time.time() - S.control_time > CONTROL_TIMEOUT:
-            ctl.brake = 1.0  # nobody is steering: do not drive away
+        if time.time() - p.control_time > CONTROL_TIMEOUT:
+            ctl.brake = 1.0  # nobody is steering this car: do not let it drive away
         else:
-            v = self.ego.get_velocity()
-            fwd = self.ego.get_transform().get_forward_vector()
+            v = p.ego.get_velocity()
+            fwd = p.ego.get_transform().get_forward_vector()
             fwd_speed = v.x * fwd.x + v.y * fwd.y + v.z * fwd.z
             ctl.throttle, ctl.brake, ctl.reverse = drive_inputs(
-                max(0.0, min(1.0, float(c["throttle"]))),
-                max(0.0, min(1.0, float(c["brake"]))),
+                clamp(float(c["throttle"]), 0.0, 1.0), clamp(float(c["brake"]), 0.0, 1.0),
                 bool(c["reverse"]), fwd_speed)
-            ctl.steer = max(-1.0, min(1.0, float(c["steer"])))
+            ctl.steer = clamp(float(c["steer"]), -1.0, 1.0)
             ctl.hand_brake = bool(c["hand"])
-        self.ego.apply_control(ctl)
+        p.ego.apply_control(ctl)
 
-    def refresh_slow(self, location):
-        """Values that cost a server call each: refreshed 4 times a second, not every loop."""
+    # ---- status for each player's dashboard ----
+    def refresh_slow(self, p, location):
         now = time.time()
-        if now - self.slow_t < 0.25:
+        if now - p.slow_t < 0.25:
             return
-        self.slow_t = now
+        p.slow_t = now
         wp = self.world.get_map().get_waypoint(location)
-        at_light = self.ego.is_at_traffic_light()
-        self.slow = {
-            "speed_limit": round(self.ego.get_speed_limit()),
-            "light": str(self.ego.get_traffic_light_state()).split(".")[-1] if at_light else None,
+        at_light = p.ego.is_at_traffic_light()
+        p.slow = {
+            "speed_limit": round(p.ego.get_speed_limit()),
+            "light": str(p.ego.get_traffic_light_state()).split(".")[-1] if at_light else None,
             "road": wp.road_id,
             "lane": wp.lane_id,
             "junction": bool(wp.is_junction),
         }
 
-    def publish_status(self, fps):
-        snap = self.world.get_snapshot()
-        mine = snap.find(self.ego.id)
-        tf = mine.get_transform() if mine else self.ego.get_transform()
-        v = mine.get_velocity() if mine else self.ego.get_velocity()
-        a = mine.get_acceleration() if mine else self.ego.get_acceleration()
-        self.refresh_slow(tf.location)
-        ctl = self.ego.get_control()
-
-        cars, nearby = [], 0
-        for actor_id in self.traffic:
-            other = snap.find(actor_id)
-            if other is None:
+    def name_tags(self, p, snap, roster):
+        """Where the other players' cars appear in this player's video (0..1 across and down)."""
+        cam = snap.find(p.camera.id) if p.camera else None
+        if cam is None:
+            return []
+        to_cam = np.array(cam.get_transform().get_inverse_matrix())
+        w, h = self.args.width, self.args.height
+        focal = (w / 2.0) / math.tan(math.radians(VIEWS[p.view]["fov"]) / 2.0)
+        tags = []
+        for o in roster:
+            if o["pid"] == p.pid:
                 continue
-            p = other.get_transform().location
-            cars.append([round(p.x, 1), round(p.y, 1)])
-            if math.hypot(p.x - tf.location.x, p.y - tf.location.y) <= NEARBY_METERS:
+            x, y, z, _ = to_cam @ np.array([o["x"], o["y"], o["z"] + 2.2, 1.0])  # 2.2 m above the car
+            if x < 1.0 or x > TAG_METERS:
+                continue  # behind the camera or too far
+            u, v = 0.5 + (y / x) * focal / w, 0.5 - (z / x) * focal / h
+            if -0.05 < u < 1.05 and -0.05 < v < 1.05:
+                tags.append({"name": o["name"], "color": o["color"], "u": round(u, 4), "v": round(v, 4),
+                             "dist": round(math.sqrt(x * x + y * y + z * z))})
+        return tags
+
+    def publish_player(self, p, snap, roster, traffic_xy):
+        me = next(o for o in roster if o["pid"] == p.pid)
+        mine = snap.find(p.ego.id)
+        tf = mine.get_transform() if mine else p.ego.get_transform()
+        a = mine.get_acceleration() if mine else p.ego.get_acceleration()
+        self.refresh_slow(p, tf.location)
+        ctl = p.ego.get_control()
+        nearby = sum(1 for x, y in traffic_xy if math.hypot(x - me["x"], y - me["y"]) <= NEARBY_METERS)
+        players = []
+        for o in roster:
+            d = math.hypot(o["x"] - me["x"], o["y"] - me["y"])
+            if o["pid"] != p.pid and d <= NEARBY_METERS:
                 nearby += 1
-
+            players.append({k: o[k] for k in ("name", "color", "x", "y", "yaw", "speed_kmh", "collisions", "autopilot")}
+                           | {"you": o["pid"] == p.pid, "dist": round(d)})
         hit = None
-        if S.last_collision:
-            hit = {"with": S.last_collision[0], "ago": round(time.time() - S.last_collision[1])}
-
-        S.status = dict(self.slow, **{
+        if p.last_collision:
+            hit = {"with": p.last_collision[0], "ago": round(time.time() - p.last_collision[1])}
+        try:
+            tags = self.name_tags(p, snap, roster)
+        except (RuntimeError, ValueError) as err:
+            print(f"(name tags: {err})", flush=True)
+            tags = []
+        p.status = dict(S.world, **p.slow, **{
+            "joined": True,
             "loading": False,
-            "speed_kmh": round(3.6 * math.sqrt(v.x ** 2 + v.y ** 2 + v.z ** 2)),
+            "you": {"name": p.name, "color": p.color, "slot": p.slot},
+            "speed_kmh": me["speed_kmh"],
             "accel": round(math.sqrt(a.x ** 2 + a.y ** 2 + a.z ** 2), 1),
             "heading": round(tf.rotation.yaw % 360),
-            "pos": {"x": round(tf.location.x, 1), "y": round(tf.location.y, 1), "z": round(tf.location.z, 1)},
+            "pos": {"x": me["x"], "y": me["y"], "z": me["z"]},
             "throttle": round(ctl.throttle, 2),
             "brake": round(ctl.brake, 2),
             "steer": round(ctl.steer, 2),
             "reverse": bool(ctl.reverse),
-            "view": self.view,
-            "mode": VIEWS[self.view]["mode"],
-            "look": self.look,
+            "view": p.view,
+            "mode": VIEWS[p.view]["mode"],
+            "look": p.look,
             "views": list(VIEWS),
-            "autopilot": self.autopilot,
-            "map": self.map_name,
-            "weather": self.weather,
-            "fps": fps,
-            "uptime": round(time.time() - S.started),
+            "autopilot": p.autopilot,
+            "fps": p.fps,
             "traffic": len(self.traffic),
             "nearby": nearby,
-            "collisions": S.collisions,
+            "collisions": p.collisions,
             "last_collision": hit,
-            "ego": {"x": round(tf.location.x, 1), "y": round(tf.location.y, 1), "yaw": round(tf.rotation.yaw, 1)},
-            "cars": cars,
-            "maps": self.map_names,
-            "weathers": self.weather_names,
+            "ego": {"x": me["x"], "y": me["y"], "yaw": me["yaw"]},
+            "cars": [[x, y] for x, y in traffic_xy],
+            "roster": players,
+            "tags": tags,
         })
 
+    def step_players(self, players):
+        now = time.time()
+        snap = self.world.get_snapshot()
+        roster = []
+        for p in players:
+            # commands and camera moves first, so the status below reflects them
+            req, p.look_request = p.look_request, None
+            if req is not None:
+                self.set_look(p, req)
+            self.apply_control(p)
+            if now - p.fps_t >= 1.0:
+                p.fps = round((p.feed.frames_total - p.fps_frames) / (now - p.fps_t))
+                p.fps_t, p.fps_frames = now, p.feed.frames_total
+            mine = snap.find(p.ego.id)
+            tf = mine.get_transform() if mine else p.ego.get_transform()
+            v = mine.get_velocity() if mine else p.ego.get_velocity()
+            roster.append({"pid": p.pid, "name": p.name, "color": p.color, "slot": p.slot,
+                           "x": round(tf.location.x, 1), "y": round(tf.location.y, 1), "z": round(tf.location.z, 1),
+                           "yaw": round(tf.rotation.yaw, 1),
+                           "speed_kmh": round(3.6 * math.sqrt(v.x ** 2 + v.y ** 2 + v.z ** 2)),
+                           "collisions": p.collisions, "autopilot": p.autopilot})
+        roster.sort(key=lambda o: o["slot"])
+        traffic_xy = []
+        for actor_id in self.traffic:
+            other = snap.find(actor_id)
+            if other is not None:
+                loc = other.get_transform().location
+                traffic_xy.append((round(loc.x, 1), round(loc.y, 1)))
+        for p in players:
+            try:
+                self.publish_player(p, snap, roster, traffic_xy)
+            except RuntimeError as err:
+                print(f"(status of {p.name}: {err})", flush=True)
+
     def run(self):
-        last_t, last_frames, fps = time.time(), 0, 0
         while not S.stop.is_set():
+            self.publish_world()
+            with S.lock:
+                players = list(S.players.values())
+            now = time.time()
+            # players arriving, leaving, or whose car vanished
+            for p in players:
+                try:
+                    if p.leaving or now - p.last_seen > PLAYER_TIMEOUT:
+                        self.remove_player(p)
+                    elif p.ego is None:
+                        self.spawn_player(p)
+                    elif not p.ego.is_alive:
+                        self.destroy_player_actors(p)
+                        self.spawn_player(p)
+                except RuntimeError as err:
+                    print(f"(player {p.name}: {err})", flush=True)
+            # commands from the browsers
             try:
                 while True:
-                    self.handle(S.commands.get_nowait())
+                    pid, cmd = S.commands.get_nowait()
+                    p = S.players.get(pid)
+                    if p is not None and p.ego is not None:
+                        try:
+                            self.handle(p, cmd)
+                        except RuntimeError as err:
+                            print(f"(command from {p.name}: {err})", flush=True)
             except queue.Empty:
                 pass
-            if not self.ego or not self.ego.is_alive:
-                self.setup(None)
-            try:
-                req, S.look_request = S.look_request, None
-                if req is not None:
-                    self.set_look(req)
-                self.apply_control()
-                now = time.time()
-                if now - last_t >= 1.0:
-                    fps = round((S.frames_total - last_frames) / (now - last_t))
-                    last_t, last_frames = now, S.frames_total
-                self.publish_status(fps)
-            except RuntimeError as err:  # e.g. the car vanished; rebuilt on the next loop
-                print(f"(loop: {err})", flush=True)
+            if S.stop.is_set():
+                break
+            with S.lock:
+                ready = [p for p in S.players.values() if p.ego is not None and p.ego.is_alive]
+            if ready:
+                try:
+                    self.step_players(ready)
+                except RuntimeError as err:  # e.g. a car vanished; handled on the next loop
+                    print(f"(loop: {err})", flush=True)
             time.sleep(0.05)
 
 
@@ -468,59 +668,94 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _json(self, code, obj):
+        self._send(code, json.dumps(obj).encode(), "application/json")
+
+    def _player(self):
+        """The player this request belongs to (?pid=...), marked as still here."""
+        pid = parse_qs(urlparse(self.path).query).get("pid", [""])[0]
+        p = S.players.get(pid)
+        if p is not None:
+            p.last_seen = time.time()
+        return pid, p
+
     def do_GET(self):
-        path = self.path.split("?")[0]
+        path = urlparse(self.path).path
         if path == "/":
             # read on every request, so edits to dashboard.html show up on a browser refresh
             with open(os.path.join(HERE, "dashboard.html"), "rb") as f:
                 self._send(200, f.read(), "text/html; charset=utf-8")
+        elif path == "/info":
+            self._json(200, S.world)
         elif path == "/state":
-            self._send(200, json.dumps(S.status).encode(), "application/json")
+            pid, p = self._player()
+            if p is None:
+                self._json(200, dict(S.world, joined=False))
+            elif not p.status:
+                self._json(200, dict(S.world, joined=True, spawning=True))
+            else:
+                self._json(200, p.status)
         elif path == "/roads":
-            self._send(200, json.dumps(S.roads).encode(), "application/json")
+            self._json(200, S.roads)
         elif path == "/snapshot.jpg":
-            with S.cond:
-                data = S.jpeg
+            _, p = self._player()
+            data = p.feed.jpeg if p else None
             if data:
                 self._send(200, data, "image/jpeg")
             else:
                 self._send(503, b"no frame yet", "text/plain")
         elif path == "/stream":
-            self.stream()
+            _, p = self._player()
+            if p is None:
+                self._send(404, b"join first", "text/plain")
+            else:
+                self.stream(p)
         else:
             self._send(404, b"not found", "text/plain")
 
     def do_POST(self):
+        path = urlparse(self.path).path
         length = int(self.headers.get("Content-Length", 0))
         try:
             data = json.loads(self.rfile.read(length) or b"{}")
         except ValueError:
             return self._send(400, b"bad json", "text/plain")
-        if self.path == "/control":
-            S.control = {k: data.get(k, S.control[k]) for k in S.control}
-            S.control_time = time.time()
-        elif self.path == "/look":
-            S.look_request = data
-        elif self.path == "/cmd":
-            S.commands.put(data)
+        if not isinstance(data, dict):
+            return self._send(400, b"bad json", "text/plain")
+        if path == "/join":
+            code, reply = join(str(data.get("pid", "")), data.get("name"), data.get("code"))
+            return self._json(code, reply)
+        pid, p = self._player()
+        if p is None:
+            return self._send(404, b"join first", "text/plain")
+        if path == "/control":
+            p.control = {k: data.get(k, p.control[k]) for k in p.control}
+            p.control_time = time.time()
+        elif path == "/look":
+            p.look_request = data
+        elif path == "/cmd":
+            S.commands.put((pid, data))
+        elif path == "/leave":
+            p.leaving = True
         else:
             return self._send(404, b"not found", "text/plain")
         self._send(200, b"ok", "text/plain")
 
-    def stream(self):
+    def stream(self, p):
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        last = -1
+        f, last = p.feed, -1
         try:
-            while not S.stop.is_set():
-                with S.cond:
-                    S.cond.wait_for(lambda: S.frame_id != last or S.stop.is_set(), timeout=5)
-                    data, last2 = S.jpeg, S.frame_id
+            while not S.stop.is_set() and not f.closed:
+                with f.cond:
+                    f.cond.wait_for(lambda: f.frame_id != last or f.closed or S.stop.is_set(), timeout=5)
+                    data, last2 = f.jpeg, f.frame_id
                 if data is None or last2 == last:
                     continue
                 last = last2
+                p.last_seen = time.time()  # an open video stream means the tab is still open
                 self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(data))
                 self.wfile.write(data)
                 self.wfile.write(b"\r\n")
@@ -539,11 +774,13 @@ def main():
     ap.add_argument("--height", type=int, default=576, help="video height (default 576)")
     ap.add_argument("--fps", type=int, default=20, help="video frames per second (default 20)")
     ap.add_argument("--quality", type=int, default=75, help="JPEG quality 30-95 (default 75; lower = less bandwidth)")
-    ap.add_argument("--traffic", type=int, default=25, help="number of other cars (default 25)")
+    ap.add_argument("--traffic", type=int, default=25, help="number of NPC cars (default 25)")
+    ap.add_argument("--max-players", type=int, default=3, help="players who can join at once (default 3)")
     ap.add_argument("--map", default=None, help="map to load at start, e.g. Town03 (default: current map)")
     ap.add_argument("--weather", default="ClearNoon", help="weather preset (default ClearNoon)")
-    ap.add_argument("--view", default="chase", choices=list(VIEWS), help="start camera (default chase)")
+    ap.add_argument("--view", default="chase", choices=list(VIEWS), help="first camera of a new player (default chase)")
     args = ap.parse_args()
+    args.max_players = clamp(args.max_players, 1, len(PLAYER_COLORS))
 
     try:
         sim = Sim(args)
@@ -556,21 +793,26 @@ def main():
     server = ThreadingHTTPServer((args.bind, args.web_port), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"Web viewer on http://{args.bind}:{args.web_port}  (open it through the SSH tunnel)", flush=True)
+    code_note = ", join code required" if S.join_code else ""
+    print(f"Web viewer on http://{args.bind}:{args.web_port}  (up to {args.max_players} players{code_note})", flush=True)
 
     try:
         sim.setup(args.map)
         sim.run()
     finally:
         print("Shutting down: removing the cars I created ...", flush=True)
-        with S.cond:
-            S.cond.notify_all()
+        with S.lock:
+            players = list(S.players.values())
+        for p in players:
+            with p.feed.cond:
+                p.feed.closed = True
+                p.feed.cond.notify_all()
         server.shutdown()
         sim.teardown()
         server.server_close()
         if S.restart_map:
             with open(RESTART_FILE, "w") as f:
-                f.write(f"--map {S.restart_map} --weather {sim.weather} --view {sim.view}\n")
+                f.write(f"--map {S.restart_map} --weather {sim.weather}\n")
             print(f"Restarting on map {S.restart_map} ...", flush=True)
             sys.exit(RESTART_EXIT_CODE)
         print("Done.", flush=True)

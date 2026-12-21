@@ -1,14 +1,16 @@
-# CARLA 0.9.16 on this server, watched from your PC's browser
+# CARLA 0.9.16 on this server, played from your PC's browser (up to 3 players)
 
-Everything runs on the server (the ML workstation): CARLA, a car, the traffic
-and the camera. Your PC only needs a **web browser and an SSH tunnel**: no
-Python, no CARLA package, so it works on a Mac too. You see the world as live
-video and drive with the keyboard.
+Everything runs on the server (the ML workstation): CARLA, the cars, the NPC
+traffic and the cameras. Each player only needs a **web browser and a way to
+reach the server** (an SSH tunnel): no Python, no CARLA package, so it works on
+a Mac too. Each player sees their own car as live video and drives with the
+keyboard; everyone drives in the same world.
 
 ```
- YOUR PC                                         SERVER (131.123.237.31)
- browser -> http://localhost:8765 ==ssh tunnel==> web viewer (port 8765)
-                                                    |-> CARLA (headless, on the GPU)
+ PLAYER 1's PC                                   SERVER (131.123.237.31)
+ browser -> http://localhost:8765 ==ssh tunnel==> web viewer (port 8765) --> CARLA (headless, GPU)
+ PLAYER 2's PC                                        |  one car + camera + video per player
+ browser -> http://localhost:8765 ==ssh tunnel==>     |  25 NPC cars shared by everyone
 ```
 
 ## Quick start
@@ -42,6 +44,9 @@ ssh -N -L 8765:127.0.0.1:8765 rashraf@131.123.237.31
 ```
 then open http://localhost:8765.
 
+The page asks for **your name**, then gives you your own car (each player has a
+colour: red, blue, green). Close the tab or press *Leave* to free your slot.
+
 ### 2. Drive
 
 | Key | Does |
@@ -61,15 +66,49 @@ a video game: the chase and top-down cameras orbit the car, the hood camera turn
 your head. Scroll to zoom, double-click to reset. The *Camera* card on the right
 has sliders for the same thing.
 
-**The dashboard** next to the video shows: speed gauge with the speed limit,
-throttle / brake / steering, traffic light, position, heading, road and lane,
-nearby cars, collisions, a rotating minimap (click it to change range), and
-the video frame rate. Weather and map are dropdowns in the *Scene* card.
-**Changing the map restarts the viewer and takes about 10-20 seconds**; the page
-says "Reconnecting ..." and comes back by itself, keeping your weather and camera.
+**The dashboard** next to the video shows: the other players (speed, distance),
+speed gauge with the speed limit, throttle / brake / steering, traffic light,
+position, heading, road and lane, nearby cars, collisions (including which
+player hit you), a rotating minimap with the other players on it (click it to
+change range), and your video frame rate. **Name tags** float over the other
+players' cars in your video.
 
-The car brakes by itself if the browser stops sending input for 2 seconds
-(closed laptop, lost connection), so it never drives off alone.
+Weather and map (the *World* card) are **shared**: anyone can change them, for
+everyone. **Changing the map restarts the game for all players and takes about
+10-20 seconds**; every page says "Reconnecting ..." and rejoins by itself.
+
+A car brakes by itself if its browser stops sending input for 2 seconds
+(closed laptop, lost connection), so it never drives off alone. A player who
+is gone for 60 seconds is removed and their slot freed.
+
+## Playing together (up to 3 players)
+
+Every player opens the page and types a name; that's all. Each browser tab is
+one player, so you can also try it alone with two tabs. When all slots are
+taken, the page says the game is full.
+
+**How a friend in another place reaches the server** (pick one):
+
+1. **Their own SSH login on the server (simplest, safe).** They run the same
+   tunnel on their PC with their own user name, then open http://localhost:8765:
+   ```
+   ssh -N -L 8765:127.0.0.1:8765 THEIR_USER@131.123.237.31
+   ```
+   If the server only accepts SSH from the campus network, they need the
+   university VPN when off campus.
+2. **Tailscale (no SSH account needed).** Invite them to your Tailscale network,
+   then in `config.env` on the server set `WEB_BIND` to the server's Tailscale IP
+   (`100.80.179.112`) and a `WEB_JOIN_CODE`, and restart the viewer. They open
+   `http://100.80.179.112:8765` and type the code. You then use the same address
+   (or tunnel with `-L 8765:100.80.179.112:8765`), because the viewer no longer
+   listens on 127.0.0.1.
+
+Don't set `WEB_BIND=0.0.0.0` on the campus network: anyone who can reach the
+server could then drive (the join code is the only lock).
+
+**Cost per player** (measured on the Quadro RTX 6000): an extra camera adds well
+under 100 MB of VRAM (not measurable against CARLA's own ~7.7 GB), about half a CPU
+core for the video, and ~1.1 MB/s of bandwidth for that player.
 
 ### 3. Stop
 
@@ -91,15 +130,18 @@ options to the command, for example:
 | Option / setting | Default | Meaning |
 |---|---|---|
 | `--map` | current | Town01-05, Town10HD (`_Opt` = lighter version) |
-| `--traffic` / `WEB_TRAFFIC` | 25 | other cars driving around |
+| `--traffic` / `WEB_TRAFFIC` | 25 | NPC cars driving around |
+| `--max-players` / `WEB_MAX_PLAYERS` | 3 | players at once (up to 6) |
+| `--bind` / `WEB_BIND` | 127.0.0.1 | address the page listens on (see *Playing together*) |
+| `WEB_JOIN_CODE` | empty | code players must type to join; empty = none |
 | `--width` `--height` | 1024 x 576 | video size |
 | `--quality` / `WEB_QUALITY` | 75 | JPEG quality 30-95 |
 | `--fps` / `WEB_FPS` | 20 | frames per second |
-| `--weather`, `--view` | ClearNoon, chase | starting weather and camera |
+| `--weather`, `--view` | ClearNoon, chase | starting weather, and the first camera of a new player |
 | `WEB_PORT` | 8765 | port on the server; use the same number in the tunnel |
 
-**Bandwidth:** the default stream is about 1.1 MB/s (~9 Mbit/s). Lower the size
-or quality if it stutters through the tunnel.
+**Bandwidth:** the default stream is about 1.1 MB/s (~9 Mbit/s) per player. Lower
+the size or quality if it stutters through the tunnel.
 
 ## What's in this folder
 
@@ -109,8 +151,8 @@ or quality if it stutters through the tunnel.
 | `status.sh` | what's running, ports, GPU, last log lines (`--test` also checks a camera) |
 | `start_server.sh` / `stop_server.sh` | start / stop only CARLA (headless, in tmux) |
 | `config.env` | all settings in one place |
-| `web/carla_web.py` | the viewer: serves the page + video, drives the car, collects the status |
-| `web/dashboard.html` | the page itself (dashboard, mouse look, minimap); edit it and refresh the browser |
+| `web/carla_web.py` | the game server: players, their cars, cameras and video, NPC traffic, status |
+| `web/dashboard.html` | the page itself (lobby, dashboard, mouse look, minimap, name tags); edit it and refresh |
 | `web/supervise.sh` | restarts the viewer after a map change or a crash |
 | `setup_env.sh` | one-time: creates the `carla` conda env (already done) |
 | `client/watch.sh`, `watch.bat` | **for your PC:** tunnel + browser + start/stop |
@@ -143,9 +185,9 @@ travels over the tunnel, so the browser route is usually smoother.
 
 ## Things to know
 
-- **One viewer at a time.** Several browser tabs can watch, but they all share the same car and controls.
+- **One game at a time.** Up to `WEB_MAX_PLAYERS` people play in it; don't start a second viewer on another port (each would remove the other's cars).
 - **If something else already uses port 8765** (or 8080, which another program on this server holds), change `WEB_PORT` in `config.env` and in your tunnel command.
-- **The page is only reachable through the SSH tunnel** (it listens on 127.0.0.1 and has no password). Don't change `--bind` to `0.0.0.0` unless the network is trusted.
+- **By default the page is only reachable through an SSH tunnel** (it listens on 127.0.0.1). Don't change `--bind` to `0.0.0.0` unless the network is trusted.
 - **Out of GPU memory or slow:** use `CARLA_QUALITY=Low` in `config.env`, fewer cars, or a smaller video size.
 - **CARLA keeps cars of a crashed script.** The viewer removes its own leftovers when it starts.
 
@@ -160,3 +202,5 @@ travels over the tunnel, so the browser route is usually smoother.
 | Keys do nothing | Click the page once so it has focus. Keys are ignored while a dropdown is selected. |
 | Viewer died | It restarts itself within seconds; details in `logs/web_latest.log`. |
 | `start_web.sh`: "port 8765 is already in use" | Another program holds it: change `WEB_PORT`. |
+| "The game is full" | All slots are taken. Someone closes their tab or presses *Leave*, or raise `WEB_MAX_PLAYERS`. |
+| A friend's page won't load | Their tunnel isn't open, or (Tailscale) they're not on your tailnet / `WEB_BIND` isn't set. |

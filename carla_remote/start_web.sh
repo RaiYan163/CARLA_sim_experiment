@@ -40,17 +40,27 @@ mkdir -p "$HERE/logs"
 LOG="$HERE/logs/web_$(date +%Y%m%d_%H%M%S).log"
 ln -sfn "$LOG" "$HERE/logs/web_latest.log"
 
+WEB_BIND="${WEB_BIND:-127.0.0.1}"
 CMD=( "$PY" -u "$HERE/web/carla_web.py"
-      --port "$CARLA_RPC_PORT" --web-port "$WEB_PORT"
+      --port "$CARLA_RPC_PORT" --web-port "$WEB_PORT" --bind "$WEB_BIND"
       --width "$WEB_WIDTH" --height "$WEB_HEIGHT" --fps "$WEB_FPS"
       --quality "$WEB_QUALITY" --traffic "$WEB_TRAFFIC"
+      --max-players "${WEB_MAX_PLAYERS:-3}"
       "$@" )
+# The join code goes in through the environment, not the command line.
+PREFIX=()
+if [[ -n "${WEB_JOIN_CODE:-}" ]]; then
+    PREFIX=(env "CARLA_WEB_JOIN_CODE=$WEB_JOIN_CODE")
+fi
 
-echo "Starting the web viewer ..."
-tmux new-session -d -s "$WEB_SESSION" "$(printf '%q ' "$HERE/web/supervise.sh" "$LOG" "${CMD[@]}")"
+echo "Starting the web viewer (up to ${WEB_MAX_PLAYERS:-3} players, listening on $WEB_BIND:$WEB_PORT) ..."
+tmux new-session -d -s "$WEB_SESSION" \
+    "$(printf '%q ' ${PREFIX[@]+"${PREFIX[@]}"} "$HERE/web/supervise.sh" "$LOG" "${CMD[@]}")"
 
+CHECK_HOST="$WEB_BIND"
+[[ "$CHECK_HOST" == "0.0.0.0" ]] && CHECK_HOST=127.0.0.1
 for ((i = 0; i < 90; i++)); do
-    if curl -fs "http://127.0.0.1:$WEB_PORT/state" 2>/dev/null | grep -q '"loading": false'; then
+    if curl -fs "http://$CHECK_HOST:$WEB_PORT/info" 2>/dev/null | grep -q '"loading": false'; then
         echo "Ready (took ${i}s). Log: $LOG"
         echo
         echo "On your PC, open the tunnel and then the page:"

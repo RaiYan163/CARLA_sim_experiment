@@ -1,24 +1,29 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>CARLA dashboard</title>
+<html lang="en"><head><meta charset="utf-8"><title>CARLA multiplayer</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
   :root{--bg:#0b0d10;--panel:#101318;--card:#171b21;--line:#262c35;--txt:#e6e8eb;--dim:#8b94a1;
-        --acc:#5b8def;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
+        --acc:#5b8def;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--me:#5b8def}
   *{box-sizing:border-box}
   html,body{margin:0;height:100%;background:var(--bg);color:var(--txt);font:13px/1.4 system-ui,-apple-system,sans-serif}
   #app{display:flex;flex-direction:column;height:100%}
 
   /* top bar */
   header{display:flex;align-items:center;gap:10px;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--line)}
-  header h1{font-size:15px;margin:0 8px 0 0;font-weight:650;letter-spacing:.3px}
+  header h1{font-size:15px;margin:0 6px 0 0;font-weight:650;letter-spacing:.3px}
   .pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:99px;background:#1d222a;color:var(--dim);font-size:12px}
   .pill i{width:8px;height:8px;border-radius:50%;background:var(--bad)}
   .pill.live i{background:var(--ok)}
   .pill.live{color:var(--txt)}
+  #mePill b{color:var(--txt)}
+  #mePill i{background:var(--me)}
   .spacer{flex:1}
-  button,select{background:#1d222a;color:inherit;border:1px solid #333a45;border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
+  button,select,input[type=text],input[type=password]{background:#1d222a;color:inherit;border:1px solid #333a45;border-radius:6px;
+    padding:5px 10px;font:inherit}
+  button,select{cursor:pointer}
   button:hover,select:hover{border-color:var(--acc)}
   button.on{background:#2b4a8a;border-color:var(--acc)}
+  button.primary{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
   kbd{background:#252b34;border-radius:4px;padding:0 5px;font-size:11px;color:var(--dim)}
 
   main{flex:1;min-height:0;display:grid;grid-template-columns:1fr 340px}
@@ -44,7 +49,13 @@
   #hint{left:12px;top:56px;color:#cdd3db;font-size:12px;background:rgba(0,0,0,.5);padding:6px 10px;border-radius:8px;
         transition:opacity .6s;max-width:min(320px,calc(100% - 24px))}
   #hint.gone{opacity:0}
-  #msg{inset:0;display:none;align-items:center;justify-content:center;font-size:20px;background:rgba(0,0,0,.65)}
+  #msg{inset:0;display:none;align-items:center;justify-content:center;font-size:20px;background:rgba(0,0,0,.65);text-align:center;padding:20px}
+  #tags{inset:0;overflow:hidden}
+  .tag{position:absolute;transform:translate(-50%,-100%);padding:2px 8px;border-radius:99px;background:rgba(0,0,0,.6);
+       border:2px solid #fff;color:#fff;font:600 12px system-ui;white-space:nowrap;text-shadow:0 1px 2px #000}
+  .tag small{font-weight:400;color:#cdd3db;margin-left:4px}
+  .tag::after{content:"";position:absolute;left:50%;bottom:-7px;transform:translateX(-50%);border:5px solid transparent;
+              border-top-color:inherit}
 
   #hudspeed{left:50%;bottom:12px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:2px}
   #hudspeed .row{display:flex;align-items:flex-end;gap:12px}
@@ -66,11 +77,12 @@
   aside{background:var(--panel);border-left:1px solid var(--line);overflow:auto;padding:10px;display:flex;flex-direction:column;gap:10px}
   .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
   .card h2{margin:0 0 8px;font-size:11px;font-weight:650;letter-spacing:.8px;text-transform:uppercase;color:var(--dim)}
+  .card h2 span{font-weight:400;text-transform:none;letter-spacing:0}
   dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin:0}
   dt{color:var(--dim)}
   dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}
   .big{font-size:22px;font-weight:650}
-  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#444}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#444;flex:none}
   .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
   #mm{width:100%;aspect-ratio:1;display:block;border-radius:8px;background:#0c0f13;cursor:pointer}
   .rng{display:grid;grid-template-columns:48px 1fr 46px;align-items:center;gap:8px;margin:6px 0}
@@ -79,20 +91,43 @@
   .btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
   .field{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:5px 0}
   .field select{flex:1;max-width:190px}
+  #roster{display:flex;flex-direction:column;gap:6px}
+  .prow{display:grid;grid-template-columns:auto 1fr auto auto;gap:8px;align-items:center;padding:5px 8px;border-radius:7px;background:#12161c}
+  .prow.you{outline:1px solid #333a45}
+  .prow .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .prow .sp,.prow .ds{color:var(--dim);font-variant-numeric:tabular-nums;font-size:12px}
+  .empty{color:var(--dim);font-size:12px;padding:2px 8px}
+
+  /* lobby */
+  #lobby{position:fixed;inset:0;background:rgba(5,7,10,.88);display:none;align-items:center;justify-content:center;z-index:10}
+  #lobby .box{width:min(380px,92vw);background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px}
+  #lobby h2{margin:0 0 4px;font-size:20px}
+  #lobby p{margin:0 0 14px;color:var(--dim)}
+  #lobby label{display:block;color:var(--dim);margin:10px 0 4px}
+  #lobby input{width:100%}
+  #lobby .row{display:flex;justify-content:space-between;align-items:center;margin-top:16px}
+  #lobbyMsg{color:var(--bad);min-height:18px;margin-top:10px}
+  #lobbySlots{display:flex;gap:6px;margin-top:12px}
+  #lobbySlots i{width:22px;height:8px;border-radius:4px;background:#2a3039}
+  #lobbySlots i.full{background:var(--acc)}
 </style></head><body><div id="app">
 
 <header>
-  <h1>CARLA dashboard</h1>
+  <h1>CARLA</h1>
   <span class="pill" id="conn"><i></i><span id="connText">Connecting</span></span>
+  <span class="pill" id="mePill" style="display:none"><i></i><span>You: <b id="meName"></b></span></span>
+  <span class="pill" id="countPill">0 / 3 players</span>
   <span class="spacer"></span>
   <button id="auto">Autopilot <kbd>P</kbd></button>
   <button id="resp">New car <kbd>R</kbd></button>
   <button id="full">Fullscreen</button>
+  <button id="leave">Leave</button>
 </header>
 
 <main>
   <section id="stage">
-    <img id="v" alt="CARLA camera">
+    <img id="v" alt="" aria-label="Your camera">
+    <div class="ov" id="tags"></div>
 
     <div class="ov chips" id="chips"></div>
 
@@ -125,6 +160,11 @@
 
   <aside>
     <div class="card">
+      <h2>Players <span id="rosterCount"></span></h2>
+      <div id="roster"></div>
+    </div>
+
+    <div class="card">
       <h2>Vehicle</h2>
       <dl>
         <dt>Speed</dt><dd class="big" id="vSpeed">0 km/h</dd>
@@ -142,13 +182,13 @@
       <dl>
         <dt>Traffic light</dt><dd id="sLight">&ndash;</dd>
         <dt>Cars within 30 m</dt><dd id="sNear">0</dd>
-        <dt>Cars in world</dt><dd id="sTraffic">0</dd>
+        <dt>NPC cars in world</dt><dd id="sTraffic">0</dd>
         <dt>Collisions</dt><dd id="sHit">0</dd>
       </dl>
     </div>
 
     <div class="card">
-      <h2>Minimap <span style="font-weight:400;text-transform:none;letter-spacing:0">(click to change range)</span></h2>
+      <h2>Minimap <span>(click to change range)</span></h2>
       <canvas id="mm"></canvas>
     </div>
 
@@ -164,7 +204,7 @@
     </div>
 
     <div class="card">
-      <h2>Scene</h2>
+      <h2>World <span>(shared by all players)</span></h2>
       <div class="field"><label>Weather</label><select id="weather"></select></div>
       <div class="field"><label>Map</label><select id="map"></select></div>
     </div>
@@ -172,8 +212,8 @@
     <div class="card">
       <h2>System</h2>
       <dl>
-        <dt>Video</dt><dd id="yFps">&ndash;</dd>
-        <dt>Viewer up for</dt><dd id="yUp">&ndash;</dd>
+        <dt>Your video</dt><dd id="yFps">&ndash;</dd>
+        <dt>Server up for</dt><dd id="yUp">&ndash;</dd>
       </dl>
     </div>
 
@@ -196,17 +236,92 @@
 </main>
 </div>
 
+<div id="lobby">
+  <form class="box" id="joinForm">
+    <h2>Join the drive</h2>
+    <p id="lobbyInfo">Connecting to the server ...</p>
+    <label for="nameIn">Your name</label>
+    <input type="text" id="nameIn" maxlength="16" placeholder="e.g. Raiyan" autocomplete="nickname">
+    <div id="codeRow" style="display:none">
+      <label for="codeIn">Join code</label>
+      <input type="password" id="codeIn" autocomplete="off">
+    </div>
+    <div id="lobbySlots"></div>
+    <div id="lobbyMsg"></div>
+    <div class="row"><span style="color:var(--dim)">Each player gets their own car.</span>
+      <button class="primary" id="joinBtn" type="submit">Join</button></div>
+  </form>
+</div>
+
 <script>
 const $ = id => document.getElementById(id);
-const post = (url, obj) => fetch(url, {method:'POST', body: JSON.stringify(obj)}).catch(()=>{});
-const cmd = (action, value) => post('/cmd', {action, value});
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const VIEW_LABEL = {chase:'Chase', hood:'Hood', top:'Top-down'};
 
+/* ---------- who am I: one player per browser tab ---------- */
+function newId(){
+  if (window.crypto && crypto.getRandomValues) {
+    const b = new Uint8Array(12); crypto.getRandomValues(b);
+    return Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+  }
+  return (Math.random().toString(36).slice(2) + Date.now().toString(36)).padEnd(12, '0');
+}
+const PID = sessionStorage.getItem('pid') || newId();
+sessionStorage.setItem('pid', PID);
+let joined = false, wantJoin = sessionStorage.getItem('joined') === '1', joining = false;
+$('nameIn').value = localStorage.getItem('name') || '';
+
+const q = path => path + (path.includes('?') ? '&' : '?') + 'pid=' + PID;
+const post = (path, obj) => fetch(q(path), {method:'POST', body: JSON.stringify(obj)}).catch(()=>{});
+const cmd = (action, value) => post('/cmd', {action, value});
+
+/* ---------- lobby ---------- */
+function showLobby(on){
+  const was = $('lobby').style.display === 'flex';
+  $('lobby').style.display = on ? 'flex' : 'none';
+  if (on && !was) setTimeout(() => $('nameIn').focus(), 50);   // only when it opens, not on every refresh
+}
+function lobbyInfo(w){
+  const n = w.players || 0, max = w.max_players || 3;
+  $('lobbyInfo').textContent = w.loading ? 'The world is loading ...' :
+    `${n} of ${max} players in the game` + (w.map ? ` \u00b7 ${w.map}` : '');
+  $('lobbySlots').replaceChildren(...Array.from({length:max}, (_, i) => {
+    const e = document.createElement('i'); if (i < n) e.className = 'full'; return e; }));
+  $('codeRow').style.display = w.needs_code ? '' : 'none';
+  $('countPill').textContent = `${n} / ${max} players`;
+}
+async function doJoin(){
+  if (joining) return;
+  joining = true; $('joinBtn').disabled = true; $('lobbyMsg').textContent = '';
+  const name = $('nameIn').value.trim();
+  localStorage.setItem('name', name);
+  const code = $('codeIn').value || sessionStorage.getItem('code') || '';
+  try {
+    const r = await fetch('/join', {method:'POST', body: JSON.stringify({pid: PID, name, code})});
+    const j = await r.json();
+    if (r.ok && j.ok) {
+      joined = wantJoin = true; sessionStorage.setItem('joined', '1'); sessionStorage.setItem('code', code);
+      showLobby(false); connectStream();
+    } else {
+      $('lobbyMsg').textContent = j.error || ('could not join (' + r.status + ')');
+      if (r.status === 403) sessionStorage.removeItem('code');
+      wantJoin = false; sessionStorage.removeItem('joined'); showLobby(true);
+    }
+  } catch (e) { $('lobbyMsg').textContent = 'Cannot reach the server.'; showLobby(true); }
+  joining = false; $('joinBtn').disabled = false;
+}
+$('joinForm').onsubmit = e => { e.preventDefault(); doJoin(); };
+$('leave').onclick = () => {
+  navigator.sendBeacon(q('/leave'), '{}');
+  joined = wantJoin = false; sessionStorage.removeItem('joined');
+  $('v').removeAttribute('src'); $('mePill').style.display = 'none'; $('tags').replaceChildren();
+  S = null; view = null; showLobby(true);
+};
+addEventListener('pagehide', e => { if (joined && !e.persisted) navigator.sendBeacon(q('/leave'), '{}'); });
+
 /* ---------- video ---------- */
-function connectStream(){ $('v').src = '/stream?' + Date.now(); }
-$('v').onerror = () => setTimeout(connectStream, 1000);
-connectStream();
+function connectStream(){ if (joined) $('v').src = q('/stream') + '&t=' + Date.now(); }
+$('v').onerror = () => { if (joined) setTimeout(connectStream, 1000); };
 
 /* ---------- camera look (mouse, wheel, sliders) ---------- */
 let view = null, mode = 'orbit', look = {yaw:0, pitch:14, dist:6.5}, lookDirty = false, locked = false;
@@ -235,13 +350,12 @@ function configureSliders(){
 }
 function changed(){ clampLook(); lookDirty = true; showLook(); hideHint(); }
 function drag(dx, dy){
-  const k = mode === 'orbit' ? 0.35 : 0.22;
-  look.yaw += dx * k;                       // mouse right: view turns right
+  look.yaw += dx * (mode === 'orbit' ? 0.35 : 0.22);   // mouse right: view turns right
   // mouse up: view tilts up. Orbit camera: that means dropping lower; hood camera: looking higher.
   look.pitch += dy * (mode === 'orbit' ? 0.3 : -0.22);
   changed();
 }
-setInterval(() => { if (lookDirty) { lookDirty = false; post('/look', look); } }, 50);
+setInterval(() => { if (lookDirty && joined) { lookDirty = false; post('/look', look); } }, 50);
 
 const stage = $('stage');
 stage.addEventListener('pointerdown', e => {
@@ -272,7 +386,7 @@ document.addEventListener('pointerlockchange', () => {
   $('mlock').classList.toggle('on', locked);
 });
 $('mlock').onclick = toggleLock;
-$('reset').onclick = () => { cmd('reset_view'); };
+$('reset').onclick = () => cmd('reset_view');
 
 for (const [id, key] of [['rYaw','yaw'], ['rPitch','pitch'], ['rDist','dist']]) {
   $(id).oninput = e => { look[key] = parseFloat(e.target.value); changed(); };
@@ -286,7 +400,7 @@ const down = {};
 let reverse = false, steer = 0;
 const norm = k => ({arrowup:'w', arrowdown:'s', arrowleft:'a', arrowright:'d'}[k] || k);
 addEventListener('keydown', e => {
-  if (['SELECT','INPUT'].includes(e.target.tagName) || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (!joined || ['SELECT','INPUT'].includes(e.target.tagName) || e.ctrlKey || e.metaKey || e.altKey) return;
   const k = norm(e.key.toLowerCase());
   if (('wasd '.includes(k) && k.length === 1) || e.key.startsWith('Arrow')) e.preventDefault();
   if (!e.repeat) {
@@ -309,9 +423,9 @@ setInterval(() => {
   if (target) steer += Math.sign(target) * 0.12; else steer *= 0.5;
   steer = clamp(steer, -0.7, 0.7);
   if (Math.abs(steer) < 0.02 && !target) steer = 0;
-  if (busy) return;
+  if (busy || !joined) return;
   busy = true;
-  fetch('/control', {method:'POST', body: JSON.stringify({
+  fetch(q('/control'), {method:'POST', body: JSON.stringify({
       throttle: down.w ? 1 : 0, steer, brake: down.s ? 1 : 0, hand: !!down[' '], reverse})})
     .catch(()=>{}).finally(() => busy = false);
 }, 60);
@@ -320,8 +434,13 @@ setInterval(() => {
 $('auto').onclick = () => cmd('autopilot');
 $('resp').onclick = () => cmd('respawn');
 $('full').onclick = () => (stage.requestFullscreen && stage.requestFullscreen());
-for (const id of ['weather', 'map'])
-  $(id).onchange = e => { cmd(id, e.target.value); e.target.blur(); };
+$('weather').onchange = e => { cmd('weather', e.target.value); e.target.blur(); };
+$('map').onchange = e => {
+  const sel = e.target;
+  if (confirm(`Load ${sel.value}? This restarts the game for every player (about 10-20 s).`)) cmd('map', sel.value);
+  else if (S) sel.value = S.map;
+  sel.blur();
+};
 
 function fill(sel, items, current){
   if (sel.options.length !== items.length || items.some((v, i) => sel.options[i].value !== v))
@@ -342,7 +461,7 @@ const ARC = 234.6, GMAX = 140;
 function setGauge(speed, limit, s){
   const f = clamp(speed / GMAX, 0, 1);
   $('gval').setAttribute('stroke-dasharray', (ARC * f).toFixed(1) + ' 352');
-  $('gval').style.stroke = limit && speed > limit + 5 ? 'var(--bad)' : 'var(--acc)';
+  $('gval').style.stroke = limit && speed > limit + 5 ? 'var(--bad)' : 'var(--me)';
   $('gnum').textContent = speed;
   const g = $('ggear');
   g.textContent = s.reverse ? 'R' : (speed < 1 && s.brake > 0.5 ? 'P' : 'D');
@@ -354,6 +473,45 @@ function setGauge(speed, limit, s){
     m.setAttribute('x2', 70 + 65 * c); m.setAttribute('y2', 70 + 65 * n);
     m.setAttribute('visibility', 'visible');
   } else m.setAttribute('visibility', 'hidden');
+}
+
+/* ---------- name tags over the other players' cars ---------- */
+function videoRect(){
+  const img = $('v'), W = stage.clientWidth, H = stage.clientHeight;
+  const nw = img.naturalWidth || 16, nh = img.naturalHeight || 9, sc = Math.min(W / nw, H / nh);
+  return {x: (W - nw * sc) / 2, y: (H - nh * sc) / 2, w: nw * sc, h: nh * sc};
+}
+function drawTags(tags){
+  const box = $('tags'), r = videoRect();
+  while (box.children.length > tags.length) box.lastChild.remove();
+  tags.forEach((t, i) => {
+    let el = box.children[i];
+    if (!el) { el = document.createElement('div'); el.className = 'tag'; box.appendChild(el); }
+    el.style.left = (r.x + t.u * r.w) + 'px';
+    el.style.top = (r.y + t.v * r.h) + 'px';
+    el.style.borderColor = t.color;
+    el.innerHTML = '';
+    el.append(t.name);
+    const sm = document.createElement('small'); sm.textContent = t.dist + ' m'; el.append(sm);
+  });
+}
+
+/* ---------- players list ---------- */
+function drawRoster(s){
+  $('rosterCount').textContent = `(${s.roster.length} / ${s.max_players})`;
+  const rows = s.roster.map(o => {
+    const row = document.createElement('div'); row.className = 'prow' + (o.you ? ' you' : '');
+    const dot = document.createElement('span'); dot.className = 'dot'; dot.style.background = o.color;
+    const nm = document.createElement('span'); nm.className = 'nm';
+    nm.textContent = o.name + (o.you ? ' (you)' : '') + (o.autopilot ? ' \u00b7 auto' : '');
+    const sp = document.createElement('span'); sp.className = 'sp'; sp.textContent = o.speed_kmh + ' km/h';
+    const ds = document.createElement('span'); ds.className = 'ds'; ds.textContent = o.you ? '' : o.dist + ' m';
+    row.append(dot, nm, sp, ds); return row;
+  });
+  for (let i = s.roster.length; i < s.max_players; i++) {
+    const e = document.createElement('div'); e.className = 'empty'; e.textContent = 'free slot'; rows.push(e);
+  }
+  $('roster').replaceChildren(...rows);
 }
 
 /* ---------- minimap ---------- */
@@ -375,43 +533,58 @@ function drawMap(s){
   mctx.fillStyle = '#0c0f13'; mctx.fillRect(0, 0, W, W);
   const e = s.ego, yaw = e.yaw * Math.PI / 180, cs = Math.cos(yaw), sn = Math.sin(yaw);
   const px = (x, y) => { const dx = x - e.x, dy = y - e.y; return [c + (-dx * sn + dy * cs) * scale, c - (dx * cs + dy * sn) * scale]; };
+  const inside = (x, y) => x > 0 && y > 0 && x < W && y < W;
   const d = Math.max(1.5, 1.6 * dpr);
   mctx.fillStyle = '#39414d';
   for (let i = 0; i < roads.length; i += 2) {
     if (Math.abs(roads[i] - e.x) > range * 1.5 || Math.abs(roads[i + 1] - e.y) > range * 1.5) continue;
     const [x, y] = px(roads[i], roads[i + 1]);
-    if (x > 0 && y > 0 && x < W && y < W) mctx.fillRect(x - d / 2, y - d / 2, d, d);
+    if (inside(x, y)) mctx.fillRect(x - d / 2, y - d / 2, d, d);
   }
   mctx.strokeStyle = '#1f2630'; mctx.lineWidth = 1;
   for (const f of [0.5, 1]) { mctx.beginPath(); mctx.arc(c, c, c * f - 1, 0, 7); mctx.stroke(); }
-  mctx.fillStyle = '#e0a458';
+  mctx.fillStyle = '#8a7a5c';                                  // NPC traffic: small muted squares
   for (const [x, y] of s.cars) {
     const [mx, my] = px(x, y);
-    if (mx > 0 && my > 0 && mx < W && my < W) mctx.fillRect(mx - 2.5 * dpr, my - 2.5 * dpr, 5 * dpr, 5 * dpr);
+    if (inside(mx, my)) mctx.fillRect(mx - 2 * dpr, my - 2 * dpr, 4 * dpr, 4 * dpr);
   }
-  mctx.fillStyle = '#4cd964'; mctx.beginPath();           // our car: arrow pointing up
+  mctx.font = `600 ${11 * dpr}px system-ui`; mctx.textAlign = 'center';
+  for (const o of s.roster) {                                  // other players: coloured dots with names
+    if (o.you) continue;
+    let [mx, my] = px(o.x, o.y);
+    const out = !inside(mx, my);
+    mx = clamp(mx, 8 * dpr, W - 8 * dpr); my = clamp(my, 8 * dpr, W - 8 * dpr);   // off-map: pin to the edge
+    mctx.fillStyle = o.color; mctx.globalAlpha = out ? 0.6 : 1;
+    mctx.beginPath(); mctx.arc(mx, my, 5 * dpr, 0, 7); mctx.fill();
+    mctx.fillText(o.name, clamp(mx, 30 * dpr, W - 30 * dpr), my - 9 * dpr);
+    mctx.globalAlpha = 1;
+  }
+  mctx.fillStyle = s.you.color; mctx.beginPath();             // you: arrow pointing up
   mctx.moveTo(c, c - 9 * dpr); mctx.lineTo(c + 6 * dpr, c + 7 * dpr); mctx.lineTo(c, c + 3 * dpr); mctx.lineTo(c - 6 * dpr, c + 7 * dpr);
   mctx.closePath(); mctx.fill();
-  mctx.fillStyle = '#8b94a1'; mctx.font = (11 * dpr) + 'px system-ui'; mctx.fillText(range + ' m', 8 * dpr, W - 8 * dpr);
+  mctx.textAlign = 'left'; mctx.fillStyle = '#8b94a1'; mctx.font = (11 * dpr) + 'px system-ui';
+  mctx.fillText(range + ' m', 8 * dpr, W - 8 * dpr);
 }
 
 /* ---------- status polling ---------- */
-let S = null, lastGood = 0;
+let S = null;
 const fmtUp = t => t >= 3600 ? Math.floor(t / 3600) + 'h ' + Math.floor(t % 3600 / 60) + 'm' :
                    t >= 60 ? Math.floor(t / 60) + 'm ' + (t % 60) + 's' : t + 's';
-function setLive(on, text){
-  $('conn').classList.toggle('live', on); $('connText').textContent = text;
-}
+function setLive(on, text){ $('conn').classList.toggle('live', on); $('connText').textContent = text; }
+function message(text){ $('msg').textContent = text; $('msg').style.display = text ? 'flex' : 'none'; }
+
 function render(s){
   if (s.view !== view) {                       // camera changed (key, button, or server restart)
-    const first = view === null;
     view = s.view; mode = s.mode; look = {...s.look};
-    if (first || !s.views.every((v, i) => $('chips').children[i] && $('chips').children[i].dataset.view === v)) makeChips(s.views);
+    if (!s.views.every((v, i) => $('chips').children[i] && $('chips').children[i].dataset.view === v)) makeChips(s.views);
     configureSliders(); showLook();
     for (const b of $('chips').children) b.classList.toggle('on', b.dataset.view === view);
   } else if (!lookDirty && !stage.classList.contains('drag') && !locked && document.activeElement.type !== 'range') {
     look = {...s.look}; showLook();            // e.g. after "reset view"
   }
+  document.documentElement.style.setProperty('--me', s.you.color);
+  $('mePill').style.display = ''; $('meName').textContent = s.you.name;
+  $('countPill').textContent = `${s.roster.length} / ${s.max_players} players`;
 
   setGauge(s.speed_kmh, s.speed_limit, s);
   $('thr').style.height = (s.throttle * 100) + '%';
@@ -432,34 +605,53 @@ function render(s){
   $('vRoad').textContent = `${s.road} / ${s.lane}` + (s.junction ? ' (junction)' : '');
   $('vMode').textContent = s.autopilot ? 'Autopilot' : 'Manual' + (s.reverse ? ' (reverse)' : '');
 
-  $('sLight').innerHTML = s.light ? `<span class="dot" style="background:var(--${{Red:'bad',Yellow:'warn',Green:'ok'}[s.light] || 'dim'})"></span>${s.light}` : 'none ahead';
+  const lightCls = {Red:'bad', Yellow:'warn', Green:'ok'}[s.light] || 'dim';
+  $('sLight').innerHTML = s.light ? `<span class="dot" style="background:var(--${lightCls})"></span>${s.light}` : 'none ahead';
   $('sNear').textContent = s.nearby;
   $('sTraffic').textContent = s.traffic;
-  $('sHit').innerHTML = s.collisions
-    ? `<span class="bad">${s.collisions}</span>` + (s.last_collision ? ` <span style="color:var(--dim)">(last: ${s.last_collision.with.split('.').slice(-2).join(' ')}, ${s.last_collision.ago}s ago)</span>` : '')
-    : '<span class="ok">0</span>';
+  const hit = $('sHit'); hit.replaceChildren();
+  const n = document.createElement('span'); n.className = s.collisions ? 'bad' : 'ok'; n.textContent = s.collisions; hit.append(n);
+  if (s.collisions && s.last_collision) {
+    const w = s.last_collision.with.startsWith('player ') ? s.last_collision.with : s.last_collision.with.split('.').slice(-2).join(' ');
+    const d = document.createElement('span'); d.style.color = 'var(--dim)';
+    d.textContent = ` (last: ${w}, ${s.last_collision.ago}s ago)`; hit.append(d);
+  }
 
   $('yFps').textContent = `${s.fps} fps`;
   $('yUp').textContent = fmtUp(s.uptime);
   fill($('weather'), s.weathers, s.weather); fill($('map'), s.maps, s.map);
 
+  drawRoster(s);
+  drawTags(s.tags);
   if (roadsFor !== s.map) loadRoads(s.map);
   drawMap(s);
 }
+
 async function poll(){
+  let wait = 150;
   try {
-    const s = await (await fetch('/state')).json();
-    if (s.loading || s.speed_kmh === undefined) {
-      $('msg').textContent = 'Loading ...'; $('msg').style.display = 'flex'; setLive(false, 'Loading');
+    const s = await (await fetch(joined ? q('/state') : '/info')).json();
+    if (!joined) {
+      lobbyInfo(s); setLive(!s.loading, s.loading ? 'Loading' : 'Online');
+      if (wantJoin && !s.loading) doJoin(); else showLobby(true);
+      wait = 1500;
+    } else if (s.joined === false) {                     // server restarted or removed us: join again
+      joined = false; S = null; lobbyInfo(s);
+      message(s.loading ? 'The world is loading ... (a map change takes about 10-20 s)' : 'Rejoining ...');
+      if (!s.loading) doJoin();
+      wait = 1000;
+    } else if (s.loading || s.spawning) {
+      message(s.spawning ? 'Spawning your car ...' : 'Loading ...'); setLive(false, 'Loading');
     } else {
-      S = s; lastGood = Date.now(); $('msg').style.display = 'none'; setLive(true, 'Live');
+      S = s; message(''); setLive(true, 'Live');
+      if (!$('v').getAttribute('src')) connectStream();
       render(s);
     }
   } catch (e) {
-    $('msg').textContent = 'Reconnecting ... (a map change takes about 10 s)'; $('msg').style.display = 'flex';
-    setLive(false, 'Reconnecting');
+    message('Reconnecting ... (a map change takes about 10-20 s)'); setLive(false, 'Reconnecting');
+    wait = 1000;
   }
-  setTimeout(poll, 150);
+  setTimeout(poll, wait);
 }
 poll();
 </script></body></html>
