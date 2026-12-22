@@ -56,13 +56,13 @@ colour: red, blue, green). Close the tab or press *Leave* to free your slot.
 | `Space` | handbrake |
 | `Q` | manual reverse gear on/off (`W` then drives backwards); rarely needed now |
 | `P` | autopilot on/off |
-| `C` or `1` `2` `3` | next camera / chase / hood / top-down |
+| `C` or `1` `2` `3` `4` | next camera / chase / cab (first person) / hood / top-down (also the buttons at the top left of the video) |
 | `V` | reset the camera angle |
 | `M` | mouse capture on/off (move the mouse to look, `Esc` to release) |
 | `R` | new car (also fixes a stuck or flipped car) |
 
 **Look around with the mouse.** Hold the left button on the video and drag, like
-a video game: the chase and top-down cameras orbit the car, the hood camera turns
+a video game: the chase and top-down cameras orbit the vehicle, the cab and hood cameras turn
 your head. Scroll to zoom, double-click to reset. The *Camera* card on the right
 has sliders for the same thing.
 
@@ -72,6 +72,16 @@ position, heading, road and lane, nearby cars, collisions (including which
 player hit you), a rotating minimap with the other players on it (click it to
 change range), and your video frame rate. **Name tags** float over the other
 players' cars in your video.
+
+**Starting a game: map, vehicle, drive.** When the viewer starts, nothing is loaded. The first
+person to open the page picks a **map** (Town 01-05 and Town 10 HD, each with a short
+description); loading takes a few seconds. Then every player types a name and picks a
+**vehicle**: Tesla Model 3, Ford Mustang, Mercedes Sprinter van, ambulance, heavy truck
+(European HGV) or fire truck. After you drive off, switch views with the buttons on the
+video. The **cab** view is first person from the driver's seat, with the dashboard and
+speedometer (the steering wheel in the model does not turn, but the vehicle steers). Big
+vehicles get a wider chase and top-down camera automatically. You can switch vehicle later in
+the *World* card. Players who join after the map is chosen skip the map step.
 
 Weather and map (the *World* card) are **shared**: anyone can change them, for
 everyone. **Changing the map restarts the game for all players and takes about
@@ -129,7 +139,7 @@ options to the command, for example:
 
 | Option / setting | Default | Meaning |
 |---|---|---|
-| `--map` | current | Town01-05, Town10HD (`_Opt` = lighter version) |
+| `--map` | (map picker) | Town01-05, Town10HD (`_Opt` = lighter version). Giving it skips the map picker in the browser; `--map current` keeps whatever map CARLA already has |
 | `--traffic` / `WEB_TRAFFIC` | 25 | NPC cars driving around |
 | `--max-players` / `WEB_MAX_PLAYERS` | 3 | players at once (up to 6) |
 | `--bind` / `WEB_BIND` | 127.0.0.1 | address the page listens on (see *Playing together*) |

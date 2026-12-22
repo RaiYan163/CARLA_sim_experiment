@@ -45,10 +45,38 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # A "look" camera sits at the driver's seat and turns on the spot (yaw / pitch).
 VIEWS = {
     "chase": {"mode": "orbit", "yaw": 0.0, "pitch": 14.0, "dist": 6.5, "fov": 90},
+    "cab": {"mode": "look", "yaw": 0.0, "pitch": 0.0, "dist": 0.0, "fov": 90},  # first person, driver's seat
     "hood": {"mode": "look", "yaw": 0.0, "pitch": 0.0, "dist": 0.0, "fov": 100},
     "top": {"mode": "orbit", "yaw": 0.0, "pitch": 90.0, "dist": 28.0, "fov": 90},
 }
-PLAYER_BLUEPRINT = "vehicle.tesla.model3"
+# The vehicles a player can pick. "cab" is the driver's eye position in metres from the vehicle's
+# centre (x forward, y right, z up); each one was found by rendering the vehicle and looking at it.
+# "scale" stretches the chase and top cameras so big vehicles do not hide the camera.
+# (CarlaCola, the Fuso bus and the Cybertruck have no usable driver's seat, so they are not offered.)
+VEHICLES = {
+    "model3": {"label": "Tesla Model 3", "kind": "Car", "bp": "vehicle.tesla.model3",
+               "cab": (-0.10, -0.37, 1.22), "scale": 1.0},
+    "mustang": {"label": "Ford Mustang", "kind": "Car", "bp": "vehicle.ford.mustang",
+                "cab": (-0.25, -0.35, 1.25), "scale": 1.0},
+    "van": {"label": "Mercedes Sprinter", "kind": "Van", "bp": "vehicle.mercedes.sprinter",
+            "cab": (0.90, -0.45, 1.85), "scale": 1.3},
+    "ambulance": {"label": "Ambulance", "kind": "Van", "bp": "vehicle.ford.ambulance",
+                  "cab": (0.90, -0.45, 1.70), "scale": 1.3},
+    "truck": {"label": "Heavy truck (European HGV)", "kind": "Truck", "bp": "vehicle.carlamotors.european_hgv",
+              "cab": (2.90, -0.50, 2.55), "scale": 1.9},
+    "firetruck": {"label": "Fire truck", "kind": "Truck", "bp": "vehicle.carlamotors.firetruck",
+                  "cab": (2.00, -0.50, 2.30), "scale": 1.6},
+}
+DEFAULT_VEHICLE = "model3"
+# What the map picker shows. The viewer loads the "_Opt" (lighter) version of each town.
+MAP_INFO = {
+    "Town01": ("Town 01", "Small town with a river and bridges. Quiet, mostly single-lane roads."),
+    "Town02": ("Town 02", "Small residential town: houses, shops and simple crossings."),
+    "Town03": ("Town 03", "Busy city with a roundabout, tunnels, underpasses and hills."),
+    "Town04": ("Town 04", "Countryside: a long highway loop through hills, plus a small town."),
+    "Town05": ("Town 05", "Grid city with wide multi-lane roads, many crossings and a bridge."),
+    "Town10HD": ("Town 10 HD", "Modern downtown with tall buildings and detailed streets. The heaviest map."),
+}
 # one colour per player slot: CARLA paint ("r,g,b") and the same colour for the web page
 PLAYER_COLORS = [("230,57,70", "#e63946"), ("40,110,240", "#3b82f6"), ("30,180,90", "#22c55e"),
                  ("245,180,0", "#f5b400"), ("150,80,220", "#9650dc"), ("240,120,30", "#f0781e")]
@@ -95,20 +123,25 @@ def drive_inputs(throttle, brake, reverse_gear, fwd_speed):
     return 0.0, 0.0, fwd_speed < -STOP_SPEED  # nothing pressed: coast
 
 
-def default_look(view):
-    return {k: VIEWS[view][k] for k in ("yaw", "pitch", "dist")}
+def default_look(view, veh):
+    look = {k: VIEWS[view][k] for k in ("yaw", "pitch", "dist")}
+    look["dist"] = round(look["dist"] * veh["scale"], 1)  # bigger vehicles get a bigger orbit
+    return look
 
 
-def camera_transform(view, look):
-    """Camera position relative to the car for a view and a (yaw, pitch, dist) look state."""
+def camera_transform(view, look, veh):
+    """Camera position relative to the vehicle for a view and a (yaw, pitch, dist) look state."""
     yaw, pitch, dist = look["yaw"], look["pitch"], look["dist"]
     if VIEWS[view]["mode"] == "look":
-        return carla.Transform(carla.Location(x=0.9, y=0.0, z=1.3), carla.Rotation(pitch=pitch, yaw=yaw))
+        x, y, z = veh["cab"]  # the driver's eyes
+        if view == "hood":  # centred, a little forward and up
+            x, y, z = x + 0.6, 0.0, z + 0.1
+        return carla.Transform(carla.Location(x=x, y=y, z=z), carla.Rotation(pitch=pitch, yaw=yaw))
     p, t = math.radians(pitch), math.radians(yaw)
     loc = carla.Location(x=-dist * math.cos(p) * math.cos(t),
                          y=-dist * math.cos(p) * math.sin(t),
-                         z=1.3 + dist * math.sin(p))
-    return carla.Transform(loc, carla.Rotation(pitch=-pitch, yaw=yaw))  # always aimed at the car
+                         z=1.3 * veh["scale"] + dist * math.sin(p))
+    return carla.Transform(loc, carla.Rotation(pitch=-pitch, yaw=yaw))  # always aimed at the vehicle
 
 
 def clean_name(raw, slot):
@@ -128,13 +161,14 @@ class Feed:
 
 
 class Player:
-    def __init__(self, pid, name, slot, view):
+    def __init__(self, pid, name, slot, view, vehicle):
         self.pid, self.name, self.slot = pid, name, slot
         self.paint, self.color = PLAYER_COLORS[slot % len(PLAYER_COLORS)]
         self.feed = Feed()
         self.ego = self.camera = self.collision = None
+        self.vehicle = vehicle  # key of VEHICLES
         self.view = view
-        self.look = default_look(view)
+        self.look = default_look(view, VEHICLES[vehicle])
         self.look_request = None  # newest camera look from the browser (newest wins)
         self.autopilot = False
         self.control = {"throttle": 0.0, "steer": 0.0, "brake": 0.0, "hand": False, "reverse": False}
@@ -163,12 +197,36 @@ class Shared:
         self.started = time.time()
         self.stop = threading.Event()
         self.restart_map = None  # set when a player asks for another map
+        self.init_map = None  # the map chosen in the lobby, before anything is loaded
+        self.vehicles = dict(VEHICLES)  # the ones this CARLA install really has (set by Sim)
+        self.ready = False  # a map is loaded and players can join
 
 
 S = Shared()
 
 
-def join(pid, name, code):
+def code_ok(code):
+    return not S.join_code or hmac.compare_digest(str(code or ""), S.join_code)
+
+
+def start_map(name, code):
+    """The lobby's first step: choose the map. Only possible while nothing is loaded yet."""
+    with S.lock:
+        if S.ready:
+            return 409, {"error": f"the game is already running on {S.world.get('map')}"}
+        if not code_ok(code):
+            return 403, {"error": "wrong join code"}
+        if name not in S.world.get("maps", []):
+            return 400, {"error": "unknown map"}
+        if S.world.get("loading"):
+            return 503, {"error": "a map is already loading"}
+        S.init_map = name
+        S.world = dict(S.world, loading=True, map=name)  # the page sees "loading" right away
+    print(f"Map chosen in the lobby: {name}.", flush=True)
+    return 200, {"ok": True}
+
+
+def join(pid, name, code, vehicle):
     """Reserve a player slot. The main loop spawns the car. Returns (http code, reply)."""
     if not PID_RE.match(pid or ""):
         return 400, {"error": "bad player id"}
@@ -176,11 +234,16 @@ def join(pid, name, code):
         p = S.players.get(pid)
         if p:  # same browser tab again (e.g. a page reload): keep the car
             p.last_seen, p.leaving = time.time(), False
-            return 200, {"ok": True, "name": p.name, "color": p.color}
-        if S.join_code and not hmac.compare_digest(str(code or ""), S.join_code):
+            return 200, {"ok": True, "name": p.name, "color": p.color, "vehicle": p.vehicle}
+        if not code_ok(code):
             return 403, {"error": "wrong join code"}
         if S.world.get("loading"):
             return 503, {"error": "the world is loading, try again in a few seconds"}
+        if not S.ready:
+            return 503, {"error": "choose a map first"}
+        vehicle = vehicle if vehicle in S.vehicles else DEFAULT_VEHICLE
+        if vehicle not in S.vehicles:
+            vehicle = next(iter(S.vehicles))
         if len(S.players) >= S.max_players:
             return 409, {"error": f"the game is full ({S.max_players} players)"}
         slot = next(i for i in range(S.max_players + 1) if i not in {q.slot for q in S.players.values()})
@@ -188,10 +251,10 @@ def join(pid, name, code):
         name = clean_name(name, slot)
         if name in taken:
             name = f"{name[:13]} {slot + 1}"
-        p = Player(pid, name, slot, S.world.get("default_view", "chase"))
+        p = Player(pid, name, slot, S.world.get("default_view", "chase"), vehicle)
         S.players[pid] = p
-    print(f"Player joined: {p.name} (slot {slot + 1}).", flush=True)
-    return 200, {"ok": True, "name": p.name, "color": p.color}
+    print(f"Player joined: {p.name} (slot {slot + 1}, {S.vehicles[vehicle]['label']}).", flush=True)
+    return 200, {"ok": True, "name": p.name, "color": p.color, "vehicle": p.vehicle}
 
 
 class Sim:
@@ -209,25 +272,46 @@ class Sim:
         self.weather_names = sorted(
             n for n in dir(carla.WeatherParameters)
             if n[0].isupper() and isinstance(getattr(carla.WeatherParameters, n), carla.WeatherParameters))
+        # the vehicles this CARLA install really has
+        lib = self.client.get_world().get_blueprint_library()
+        S.vehicles = {k: v for k, v in VEHICLES.items() if len(lib.filter(v["bp"])) > 0}
         S.max_players = args.max_players
         S.join_code = os.environ.get("CARLA_WEB_JOIN_CODE", "")
+        self.ready = False
         self.publish_world(loading=True)
+
+    def map_choices(self):
+        """One card per town for the lobby: the light (_Opt) version when there is one."""
+        out = []
+        for base, (title, desc) in MAP_INFO.items():
+            name = base + "_Opt" if base + "_Opt" in self.map_names else base
+            if name in self.map_names:
+                out.append({"id": name, "title": title, "desc": desc})
+        known = {c["id"] for c in out} | {c["id"].replace("_Opt", "") for c in out}
+        for m in self.map_names:  # any other map this install has
+            if m.replace("_Opt", "") not in known and m not in known:
+                out.append({"id": m, "title": m, "desc": "Extra map."})
+        return out
 
     def publish_world(self, loading=False):
         with S.lock:
             count = len(S.players)
         S.world = {
             "loading": loading,
+            "ready": self.ready and not loading,
             "map": self.map_name,
             "weather": self.weather,
             "maps": self.map_names,
+            "map_choices": self.map_choices(),
             "weathers": self.weather_names,
+            "vehicles": [{"id": k, "label": v["label"], "kind": v["kind"]} for k, v in S.vehicles.items()],
             "players": count,
             "max_players": S.max_players,
             "needs_code": bool(S.join_code),
             "default_view": self.args.view,
             "uptime": round(time.time() - S.started),
         }
+        S.ready = self.ready and not loading
 
     # ---- building and tearing down the world ----
     def setup(self, map_name=None):
@@ -251,6 +335,7 @@ class Sim:
             world.set_weather(getattr(carla.WeatherParameters, self.weather))
         self.spawn_traffic()
         self.build_roads()
+        self.ready = True
         self.publish_world(loading=False)
 
     def build_roads(self):
@@ -339,7 +424,7 @@ class Sim:
         return near + points
 
     def spawn_player(self, p):
-        bp = self.world.get_blueprint_library().find(PLAYER_BLUEPRINT)
+        bp = self.world.get_blueprint_library().find(S.vehicles[p.vehicle]["bp"])
         bp.set_attribute("role_name", "player")
         if bp.has_attribute("color"):
             bp.set_attribute("color", p.paint)
@@ -354,7 +439,7 @@ class Sim:
         lib = self.world.get_blueprint_library()
         p.collision = self.world.spawn_actor(lib.find("sensor.other.collision"), carla.Transform(), attach_to=p.ego)
         p.collision.listen(lambda event, p=p: self.on_collision(p, event))
-        print(f"Spawned the car of {p.name}.", flush=True)
+        print(f"Spawned the {S.vehicles[p.vehicle]['label']} of {p.name}.", flush=True)
 
     def destroy_player_actors(self, p):
         try:
@@ -391,7 +476,7 @@ class Sim:
         bp.set_attribute("image_size_y", str(self.args.height))
         bp.set_attribute("fov", str(VIEWS[p.view]["fov"]))
         bp.set_attribute("sensor_tick", f"{1.0 / self.args.fps:.4f}")
-        tf = camera_transform(p.view, p.look)
+        tf = camera_transform(p.view, p.look, S.vehicles[p.vehicle])
         p.camera = self.world.spawn_actor(bp, tf, attach_to=p.ego, attachment_type=carla.AttachmentType.Rigid)
         p.camera.listen(lambda image, p=p: self.on_image(p, image))
 
@@ -420,7 +505,7 @@ class Sim:
     # ---- commands from a player's browser ----
     def set_view(self, p, name):
         p.view = name
-        p.look = default_look(name)
+        p.look = default_look(name, S.vehicles[p.vehicle])
         self.make_camera(p)
 
     def set_look(self, p, req):
@@ -439,7 +524,7 @@ class Sim:
         p.look = {"yaw": yaw, "pitch": pitch, "dist": dist}
         if p.camera:
             # on an attached camera this moves it relative to the car
-            p.camera.set_transform(camera_transform(p.view, p.look))
+            p.camera.set_transform(camera_transform(p.view, p.look, S.vehicles[p.vehicle]))
 
     def handle(self, p, cmd):
         action, value = cmd.get("action"), cmd.get("value")
@@ -449,10 +534,16 @@ class Sim:
             names = list(VIEWS)
             self.set_view(p, names[(names.index(p.view) + 1) % len(names)])
         elif action == "reset_view":
-            self.set_look(p, default_look(p.view))
+            self.set_look(p, default_look(p.view, S.vehicles[p.vehicle]))
         elif action == "respawn":
             self.destroy_player_actors(p)
             self.spawn_player(p)
+        elif action == "vehicle" and value in S.vehicles:  # switch vehicle: a new one appears at a free spawn point
+            p.vehicle = value
+            p.look = default_look(p.view, S.vehicles[value])
+            self.destroy_player_actors(p)
+            self.spawn_player(p)
+            print(f"{p.name} switched to the {S.vehicles[value]['label']}.", flush=True)
         elif action == "autopilot":
             p.autopilot = (not p.autopilot) if value is None else bool(value)
             p.ego.set_autopilot(p.autopilot, self.args.tm_port)
@@ -553,6 +644,7 @@ class Sim:
             "joined": True,
             "loading": False,
             "you": {"name": p.name, "color": p.color, "slot": p.slot},
+            "vehicle": p.vehicle,
             "speed_kmh": me["speed_kmh"],
             "accel": round(math.sqrt(a.x ** 2 + a.y ** 2 + a.z ** 2), 1),
             "heading": round(tf.rotation.yaw % 360),
@@ -613,6 +705,19 @@ class Sim:
 
     def run(self):
         while not S.stop.is_set():
+            if not self.ready:
+                # Lobby: nothing is loaded. Wait for someone to choose a map in the browser.
+                req, S.init_map = S.init_map, None
+                if req:
+                    try:
+                        self.setup(req)
+                    except RuntimeError as err:
+                        print(f"(could not load {req}: {err})", flush=True)
+                        self.publish_world()
+                else:
+                    self.publish_world()
+                time.sleep(0.2)
+                continue
             self.publish_world()
             with S.lock:
                 players = list(S.players.values())
@@ -723,7 +828,11 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             return self._send(400, b"bad json", "text/plain")
         if path == "/join":
-            code, reply = join(str(data.get("pid", "")), data.get("name"), data.get("code"))
+            code, reply = join(str(data.get("pid", "")), data.get("name"), data.get("code"),
+                               str(data.get("vehicle", "")))
+            return self._json(code, reply)
+        if path == "/setmap":  # the lobby's first step; only works while no map is loaded yet
+            code, reply = start_map(str(data.get("map", "")), data.get("code"))
             return self._json(code, reply)
         pid, p = self._player()
         if p is None:
@@ -776,7 +885,9 @@ def main():
     ap.add_argument("--quality", type=int, default=75, help="JPEG quality 30-95 (default 75; lower = less bandwidth)")
     ap.add_argument("--traffic", type=int, default=25, help="number of NPC cars (default 25)")
     ap.add_argument("--max-players", type=int, default=3, help="players who can join at once (default 3)")
-    ap.add_argument("--map", default=None, help="map to load at start, e.g. Town03 (default: current map)")
+    ap.add_argument("--map", default=None,
+                    help="load this map at start, e.g. Town03, and skip the map picker; 'current' keeps the map "
+                         "CARLA already has (default: nothing is loaded until someone picks a map in the browser)")
     ap.add_argument("--weather", default="ClearNoon", help="weather preset (default ClearNoon)")
     ap.add_argument("--view", default="chase", choices=list(VIEWS), help="first camera of a new player (default chase)")
     args = ap.parse_args()
@@ -797,7 +908,11 @@ def main():
     print(f"Web viewer on http://{args.bind}:{args.web_port}  (up to {args.max_players} players{code_note})", flush=True)
 
     try:
-        sim.setup(args.map)
+        if args.map:
+            sim.setup(None if args.map == "current" else args.map)
+        else:
+            print("Waiting in the lobby: nobody has picked a map yet.", flush=True)
+            sim.publish_world()
         sim.run()
     finally:
         print("Shutting down: removing the cars I created ...", flush=True)
