@@ -56,8 +56,9 @@ colour: red, blue, green). Close the tab or press *Leave* to free your slot.
 | `Space` | handbrake |
 | `Q` | manual reverse gear on/off (`W` then drives backwards); rarely needed now |
 | `P` | autopilot on/off |
-| `C` or `1` `2` `3` `4` | next camera / chase / cab (first person) / hood / top-down (also the buttons at the top left of the video) |
-| `V` | reset the camera angle |
+| `C` or `1` ... `9` | next view / the view with that number (the buttons at the top left of the video: chase, cab, hood, top-down, then your own saved views) |
+| `E` | open or close the view editor (the *Adjust view* button) |
+| `V` | back to the saved (or default) version of the current view |
 | `M` | mouse capture on/off (move the mouse to look, `Esc` to release) |
 | `R` | new car (also fixes a stuck or flipped car) |
 
@@ -65,6 +66,16 @@ colour: red, blue, green). Close the tab or press *Leave* to free your slot.
 a video game: the chase and top-down cameras orbit the vehicle, the cab and hood cameras turn
 your head. Scroll to zoom, double-click to reset. The *Camera* card on the right
 has sliders for the same thing.
+
+**Adjust and save your views.** *Adjust view* (or `E`) opens a panel over the video with sliders for
+turn, tilt, zoom (chase and top-down), field of view, and, in the cab and hood views, the seat
+position (forward/back, left/right, up/down). While it is open **your vehicle is held still**
+(handbrake) and the other players keep driving; closing it lets you go. *Save* keeps your changes to
+the current view (one of the four defaults), *Save as new view* adds a button of your own with a
+name, and *Reset* goes back to the default (or to the last saved version of a view you made).
+Views you made can be renamed and deleted. They are saved **in your browser, separately for each
+vehicle** (a truck's cab is not a car's cab), so they come back every time you join from the same
+browser, but they do not follow you to another computer.
 
 **The dashboard** next to the video shows: the other players (speed, distance),
 speed gauge with the speed limit, throttle / brake / steering, traffic light,

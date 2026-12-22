@@ -35,7 +35,7 @@
   #stage.locked{cursor:none}
   #v{width:100%;height:100%;object-fit:contain;display:block;-webkit-user-drag:none;pointer-events:none}
   .ov{position:absolute;pointer-events:none}
-  .chips{left:12px;top:12px;display:flex;gap:6px;pointer-events:auto}
+  .chips{left:12px;top:12px;display:flex;flex-wrap:wrap;gap:6px;pointer-events:auto;max-width:calc(100% - 140px)}
   .chips button{background:rgba(0,0,0,.55);backdrop-filter:blur(4px)}
   #signs{right:12px;top:12px;display:flex;gap:10px;align-items:center}
   .limit{width:44px;height:44px;border-radius:50%;background:#fff;border:5px solid #d6262b;color:#111;
@@ -120,6 +120,17 @@
   .cards button span{display:block;color:var(--dim);font-size:12px}
   .cards button.sel{background:#1f3158;border-color:var(--acc)}
   #stepJoin{display:none}
+  /* view editor */
+  #editor{right:12px;bottom:12px;width:300px;max-height:calc(100% - 24px);overflow:auto;display:none;pointer-events:auto;
+          background:rgba(16,19,24,.88);backdrop-filter:blur(6px);border:1px solid var(--line);border-radius:12px;padding:12px 14px;cursor:default}
+  #editor h3{margin:0 0 2px;font-size:14px}
+  #editor .sub{color:var(--warn);font-size:12px;margin-bottom:8px}
+  #editor .rng{display:grid;grid-template-columns:78px 1fr 52px;gap:6px;align-items:center;margin:5px 0}
+  #editor .rng label{color:var(--dim)}
+  #editor .rng span{text-align:right;color:var(--dim);font-variant-numeric:tabular-nums}
+  #editor .btns{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+  #editor .btns button{padding:4px 9px}
+  #eMsg{color:var(--ok);min-height:16px;margin-top:6px;font-size:12px}
 </style></head><body><div id="app">
 
 <header>
@@ -128,6 +139,7 @@
   <span class="pill" id="mePill" style="display:none"><i></i><span>You: <b id="meName"></b></span></span>
   <span class="pill" id="countPill">0 / 3 players</span>
   <span class="spacer"></span>
+  <button id="editBtn">Adjust view <kbd>E</kbd></button>
   <button id="auto">Autopilot <kbd>P</kbd></button>
   <button id="resp">New car <kbd>R</kbd></button>
   <button id="full">Fullscreen</button>
@@ -140,6 +152,27 @@
     <div class="ov" id="tags"></div>
 
     <div class="ov chips" id="chips"></div>
+
+    <div class="ov" id="editor">
+      <h3>Adjust view: <span id="eTitle"></span></h3>
+      <div class="sub">Your vehicle is held still while this is open. Other players keep driving.</div>
+      <div class="rng"><label>Turn</label><input type="range" id="eYaw" step="1"><span id="evYaw"></span></div>
+      <div class="rng"><label>Tilt</label><input type="range" id="ePitch" step="1"><span id="evPitch"></span></div>
+      <div class="rng" id="eZoomRow"><label>Zoom</label><input type="range" id="eDist" min="3" max="80" step="0.5"><span id="evDist"></span></div>
+      <div class="rng"><label>Field of view</label><input type="range" id="eFov" min="40" max="120" step="1"><span id="evFov"></span></div>
+      <div class="rng seat"><label>Seat fwd/back</label><input type="range" id="eDx" min="-2" max="2" step="0.05"><span id="evDx"></span></div>
+      <div class="rng seat"><label>Seat left/right</label><input type="range" id="eDy" min="-1" max="1" step="0.05"><span id="evDy"></span></div>
+      <div class="rng seat"><label>Seat up/down</label><input type="range" id="eDz" min="-1" max="1" step="0.05"><span id="evDz"></span></div>
+      <div class="btns">
+        <button class="primary" id="eSave">Save</button>
+        <button id="eNew">Save as new view</button>
+        <button id="eReset">Reset</button>
+        <button id="eRen" style="display:none">Rename</button>
+        <button id="eDel" style="display:none">Delete</button>
+        <button id="eDone">Done <kbd>E</kbd></button>
+      </div>
+      <div id="eMsg"></div>
+    </div>
 
     <div class="ov" id="signs">
       <div class="light" id="light"><b></b><b></b><b></b></div>
@@ -377,6 +410,7 @@ async function doJoin(){
 }
 $('joinForm').onsubmit = e => { e.preventDefault(); doJoin(); };
 $('leave').onclick = () => {
+  if (editing) openEditor(false);
   navigator.sendBeacon(q('/leave'), '{}');
   joined = wantJoin = false; sessionStorage.removeItem('joined');
   $('v').removeAttribute('src'); $('mePill').style.display = 'none'; $('tags').replaceChildren();
@@ -406,12 +440,18 @@ function showLook(){
   $('vYaw').textContent = Math.round(look.yaw) + '\u00b0';
   $('vPitch').textContent = Math.round(look.pitch) + '\u00b0';
   $('vDist').textContent = look.dist.toFixed(1) + ' m';
+  $('eYaw').value = look.yaw; $('ePitch').value = look.pitch; $('eDist').value = look.dist;
+  $('evYaw').textContent = Math.round(look.yaw) + '\u00b0';
+  $('evPitch').textContent = Math.round(look.pitch) + '\u00b0';
+  $('evDist').textContent = look.dist.toFixed(1) + ' m';
 }
 function configureSliders(){
   const orbit = mode === 'orbit';
   $('rYaw').min = orbit ? -180 : -150;  $('rYaw').max = orbit ? 180 : 150;
   $('rPitch').min = orbit ? 3 : -60;    $('rPitch').max = orbit ? 90 : 60;
   $('zoomRow').style.display = orbit ? '' : 'none';
+  $('eYaw').min = orbit ? -180 : -150;  $('eYaw').max = orbit ? 180 : 150;
+  $('ePitch').min = orbit ? 3 : -60;    $('ePitch').max = orbit ? 90 : 60;
 }
 function changed(){ clampLook(); lookDirty = true; showLook(); hideHint(); }
 function drag(dx, dy){
@@ -420,11 +460,11 @@ function drag(dx, dy){
   look.pitch += dy * (mode === 'orbit' ? 0.3 : -0.22);
   changed();
 }
-setInterval(() => { if (lookDirty && joined) { lookDirty = false; post('/look', look); } }, 50);
+setInterval(() => { if (lookDirty && joined) { lookDirty = false; post('/look', {...look, dx: cam.dx, dy: cam.dy, dz: cam.dz}); } }, 50);
 
 const stage = $('stage');
 stage.addEventListener('pointerdown', e => {
-  if (e.button !== 0 || e.target.closest('button')) return;
+  if (e.button !== 0 || e.target.closest('button, #editor')) return;
   stage.classList.add('drag'); stage.setPointerCapture(e.pointerId); window.focus();
 });
 stage.addEventListener('pointermove', e => {
@@ -434,12 +474,13 @@ const endDrag = () => stage.classList.remove('drag');
 stage.addEventListener('pointerup', endDrag);
 stage.addEventListener('pointercancel', endDrag);
 stage.addEventListener('wheel', e => {
+  if (e.target.closest('#editor')) return;
   e.preventDefault();
   if (mode !== 'orbit') return;
   look.dist *= Math.exp(e.deltaY * 0.0015);
   changed();
 }, {passive:false});
-stage.addEventListener('dblclick', e => { if (!e.target.closest('button')) cmd('reset_view'); });
+stage.addEventListener('dblclick', e => { if (!e.target.closest('button, #editor')) resetView(); });
 
 function toggleLock(){
   if (document.pointerLockElement) document.exitPointerLock();
@@ -451,11 +492,15 @@ document.addEventListener('pointerlockchange', () => {
   $('mlock').classList.toggle('on', locked);
 });
 $('mlock').onclick = toggleLock;
-$('reset').onclick = () => cmd('reset_view');
+$('reset').onclick = () => resetView();
 
 for (const [id, key] of [['rYaw','yaw'], ['rPitch','pitch'], ['rDist','dist']]) {
   $(id).oninput = e => { look[key] = parseFloat(e.target.value); changed(); };
   $(id).onchange = e => e.target.blur();   // give the keyboard back to driving
+}
+for (const [id, key] of [['eYaw','yaw'], ['ePitch','pitch'], ['eDist','dist']]) {
+  $(id).oninput = e => { look[key] = parseFloat(e.target.value); changed(); };
+  $(id).onchange = e => e.target.blur();
 }
 let hintTimer = setTimeout(hideHint, 12000);
 function hideHint(){ $('hint').classList.add('gone'); clearTimeout(hintTimer); }
@@ -465,17 +510,20 @@ const down = {};
 let reverse = false, steer = 0;
 const norm = k => ({arrowup:'w', arrowdown:'s', arrowleft:'a', arrowright:'d'}[k] || k);
 addEventListener('keydown', e => {
+  if (e.key === 'Escape' && editing) { openEditor(false); return; }
   if (!joined || ['SELECT','INPUT'].includes(e.target.tagName) || e.ctrlKey || e.metaKey || e.altKey) return;
   const k = norm(e.key.toLowerCase());
   if (('wasd '.includes(k) && k.length === 1) || e.key.startsWith('Arrow')) e.preventDefault();
+  if (k === 'e') { e.preventDefault(); if (!e.repeat) openEditor(!editing); return; }
+  if (editing) return;   // the vehicle is held while the editor is open
   if (!e.repeat) {
     if (k === 'q') reverse = !reverse;
     if (k === 'p') cmd('autopilot');
-    if (k === 'c') cmd('next_view');
+    if (k === 'c') { const ks = chipKeys(); activate(ks[(ks.indexOf(activeKey) + 1) % ks.length]); }
     if (k === 'r') cmd('respawn');
-    if (k === 'v') cmd('reset_view');
+    if (k === 'v') resetView();
     if (k === 'm') toggleLock();
-    if (S && '1234'.includes(k) && k.length === 1 && S.views[+k - 1]) cmd('view', S.views[+k - 1]);
+    if (S && '123456789'.includes(k) && k.length === 1 && chipKeys()[+k - 1]) activate(chipKeys()[+k - 1]);
   }
   down[k] = true;
 });
@@ -491,7 +539,7 @@ setInterval(() => {
   if (busy || !joined) return;
   busy = true;
   fetch(q('/control'), {method:'POST', body: JSON.stringify({
-      throttle: down.w ? 1 : 0, steer, brake: down.s ? 1 : 0, hand: !!down[' '], reverse})})
+      throttle: down.w && !editing ? 1 : 0, steer: editing ? 0 : steer, brake: down.s && !editing ? 1 : 0, hand: !!down[' '] || editing, reverse})})
     .catch(()=>{}).finally(() => busy = false);
 }, 60);
 
@@ -523,14 +571,107 @@ function fill(sel, items, current){
     sel.replaceChildren(...items.map(i => new Option(i, i)));
   if (document.activeElement !== sel) sel.value = current;
 }
-function makeChips(views){
-  $('chips').replaceChildren(...views.map(v => {
-    const b = document.createElement('button');
-    b.textContent = VIEW_LABEL[v] || v; b.dataset.view = v;
-    b.onclick = () => cmd('view', v);
-    return b;
-  }));
+/* ---------- saved views and the view editor ---------- */
+// A view = one of the 4 defaults (optionally with your saved changes) or a view you saved as new.
+// They are stored in this browser, separately for each vehicle (a truck's cab is not a car's cab).
+const cam = {fov: 90, dx: 0, dy: 0, dz: 0};      // field of view and seat position of the current view
+let editing = false, holdTimer = null, fovTimer = null, fovPending = false, msgTimer = null;
+let saved = {over: {}, custom: []}, savedFor = null, activeKey = null, chipSig = '';
+const isCustom = k => !!k && k.startsWith('c:');
+const customOf = k => saved.custom.find(c => 'c:' + c.id === k);
+const baseOf = k => isCustom(k) ? (customOf(k) || {}).base : (S && S.views.includes(k) ? k : undefined);
+const chipKeys = () => [...S.views, ...saved.custom.map(c => 'c:' + c.id)];
+const chipLabel = k => isCustom(k) ? (customOf(k) || {name: k}).name : (VIEW_LABEL[k] || k);
+function loadSaved(veh){
+  try { const j = JSON.parse(localStorage.getItem('views:' + veh)); if (j && j.over && Array.isArray(j.custom)) return j; } catch (e) {}
+  return {over: {}, custom: []};
 }
+const persist = () => { try { localStorage.setItem('views:' + S.vehicle, JSON.stringify(saved)); } catch (e) {} };
+function paramsOf(k){
+  const c = isCustom(k) ? customOf(k) : saved.over[k];
+  return c ? {view: baseOf(k), yaw: c.yaw, pitch: c.pitch, dist: c.dist, fov: c.fov, dx: c.dx, dy: c.dy, dz: c.dz} : null;
+}
+function activate(k, auto){
+  if (!k || !baseOf(k)) k = S.view;
+  activeKey = k; lookDirty = false; fovPending = false; clearTimeout(fovTimer);
+  const p = paramsOf(k);
+  if (p) cmd('apply_view', p);
+  else if (!auto || S.view !== baseOf(k)) cmd('view', baseOf(k));
+  buildChips(); if (editing) showEditor();
+}
+function buildChips(){
+  const keys = chipKeys(), sig = JSON.stringify(keys.map(chipLabel));
+  if (sig !== chipSig) {
+    chipSig = sig;
+    $('chips').replaceChildren(...keys.map((k, i) => {
+      const b = document.createElement('button');
+      b.textContent = chipLabel(k); b.dataset.key = k; b.title = i < 9 ? 'key ' + (i + 1) : '';
+      b.onclick = () => activate(k);
+      return b;
+    }));
+  }
+  for (const b of $('chips').children) b.classList.toggle('on', b.dataset.key === activeKey);
+}
+const resetView = () => activate(activeKey || S.view);    // back to the saved (or default) version of this view
+const currentParams = () => ({yaw: look.yaw, pitch: look.pitch, dist: look.dist, fov: cam.fov, dx: cam.dx, dy: cam.dy, dz: cam.dz});
+function flash(text){ $('eMsg').textContent = text; clearTimeout(msgTimer); msgTimer = setTimeout(() => $('eMsg').textContent = '', 2500); }
+function showCam(){
+  $('eFov').value = cam.fov; $('evFov').textContent = Math.round(cam.fov) + '\u00b0';
+  for (const [id, key] of [['Dx','dx'], ['Dy','dy'], ['Dz','dz']]) {
+    $('e' + id).value = cam[key]; $('ev' + id).textContent = (cam[key] >= 0 ? '+' : '') + cam[key].toFixed(2) + ' m';
+  }
+}
+function showEditor(){
+  const orbit = mode === 'orbit', custom = isCustom(activeKey);
+  $('eTitle').textContent = chipLabel(activeKey || view);
+  $('eZoomRow').style.display = orbit ? '' : 'none';
+  for (const r of document.querySelectorAll('#editor .seat')) r.style.display = orbit ? 'none' : '';
+  $('eRen').style.display = $('eDel').style.display = custom ? '' : 'none';
+  showLook(); showCam();
+}
+function openEditor(on){
+  if (on && !(joined && S)) return;
+  editing = on; clearInterval(holdTimer);
+  $('editor').style.display = on ? 'block' : 'none'; $('editBtn').classList.toggle('on', on);
+  for (const k in down) down[k] = false;
+  if (on) { cmd('hold', true); holdTimer = setInterval(() => cmd('hold', true), 1000); showEditor(); }
+  else cmd('hold', false);
+}
+for (const [id, key] of [['eDx','dx'], ['eDy','dy'], ['eDz','dz']]) {
+  $(id).oninput = e => { cam[key] = parseFloat(e.target.value); lookDirty = true; showCam(); };
+  $(id).onchange = e => e.target.blur();
+}
+$('eFov').oninput = e => {
+  cam.fov = parseFloat(e.target.value); showCam(); fovPending = true;
+  clearTimeout(fovTimer); fovTimer = setTimeout(() => { fovPending = false; cmd('fov', cam.fov); }, 250);
+};
+$('eFov').onchange = e => e.target.blur();
+$('editBtn').onclick = () => openEditor(!editing);
+$('eDone').onclick = () => openEditor(false);
+$('eSave').onclick = () => {
+  if (!activeKey) return;
+  if (isCustom(activeKey)) Object.assign(customOf(activeKey), currentParams()); else saved.over[activeKey] = currentParams();
+  persist(); flash('Saved: ' + chipLabel(activeKey) + '.');
+};
+$('eNew').onclick = () => {
+  const name = (prompt('Name for the new view:', 'My view ' + (saved.custom.length + 1)) || '').trim().slice(0, 20);
+  if (!name) return;
+  const c = {id: Date.now().toString(36), name, base: S.view, ...currentParams()};
+  saved.custom.push(c); persist(); activeKey = 'c:' + c.id; buildChips(); showEditor(); flash('Saved as "' + name + '".');
+};
+$('eReset').onclick = () => {
+  if (isCustom(activeKey)) { activate(activeKey); flash('Back to the saved version.'); }
+  else { delete saved.over[activeKey]; persist(); activate(activeKey); flash('Back to the default.'); }
+};
+$('eRen').onclick = () => {
+  const c = customOf(activeKey); if (!c) return;
+  const name = (prompt('New name:', c.name) || '').trim().slice(0, 20);
+  if (name) { c.name = name; persist(); buildChips(); showEditor(); }
+};
+$('eDel').onclick = () => {
+  const c = customOf(activeKey); if (!c || !confirm('Delete the view "' + c.name + '"?')) return;
+  saved.custom = saved.custom.filter(x => x !== c); persist(); activate(c.base);
+};
 
 /* ---------- gauge ---------- */
 const ARC = 234.6, GMAX = 140;
@@ -650,14 +791,21 @@ function setLive(on, text){ $('conn').classList.toggle('live', on); $('connText'
 function message(text){ $('msg').textContent = text; $('msg').style.display = text ? 'flex' : 'none'; }
 
 function render(s){
+  if (savedFor !== s.vehicle) {                // joined, or switched vehicle: use that vehicle's saved views
+    savedFor = s.vehicle; saved = loadSaved(s.vehicle);
+    activate(activeKey && baseOf(activeKey) ? activeKey : s.view, true);
+  }
   if (s.view !== view) {                       // camera changed (key, button, or server restart)
     view = s.view; mode = s.mode; look = {...s.look};
-    if (!s.views.every((v, i) => $('chips').children[i] && $('chips').children[i].dataset.view === v)) makeChips(s.views);
-    configureSliders(); showLook();
-    for (const b of $('chips').children) b.classList.toggle('on', b.dataset.view === view);
+    cam.fov = s.fov; [cam.dx, cam.dy, cam.dz] = s.offset;
+    if (!activeKey || baseOf(activeKey) !== s.view) activeKey = s.view;
+    configureSliders(); showLook(); showCam(); if (editing) showEditor();
   } else if (!lookDirty && !stage.classList.contains('drag') && !locked && document.activeElement.type !== 'range') {
     look = {...s.look}; showLook();            // e.g. after "reset view"
+    if (!fovPending) { cam.fov = s.fov; [cam.dx, cam.dy, cam.dz] = s.offset; }
+    showCam();
   }
+  buildChips();
   document.documentElement.style.setProperty('--me', s.you.color);
   $('mePill').style.display = ''; $('meName').textContent = s.you.name;
   $('countPill').textContent = `${s.roster.length} / ${s.max_players} players`;

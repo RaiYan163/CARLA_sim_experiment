@@ -129,19 +129,45 @@ def default_look(view, veh):
     return look
 
 
-def camera_transform(view, look, veh):
-    """Camera position relative to the vehicle for a view and a (yaw, pitch, dist) look state."""
+def camera_transform(view, look, veh, offset=(0.0, 0.0, 0.0)):
+    """Camera position relative to the vehicle for a view and a (yaw, pitch, dist) look state.
+    offset moves the camera of a first-person view (forward, right, up) from its default seat."""
     yaw, pitch, dist = look["yaw"], look["pitch"], look["dist"]
     if VIEWS[view]["mode"] == "look":
         x, y, z = veh["cab"]  # the driver's eyes
         if view == "hood":  # centred, a little forward and up
             x, y, z = x + 0.6, 0.0, z + 0.1
+        x, y, z = x + offset[0], y + offset[1], z + offset[2]
         return carla.Transform(carla.Location(x=x, y=y, z=z), carla.Rotation(pitch=pitch, yaw=yaw))
     p, t = math.radians(pitch), math.radians(yaw)
     loc = carla.Location(x=-dist * math.cos(p) * math.cos(t),
                          y=-dist * math.cos(p) * math.sin(t),
                          z=1.3 * veh["scale"] + dist * math.sin(p))
     return carla.Transform(loc, carla.Rotation(pitch=-pitch, yaw=yaw))  # always aimed at the vehicle
+
+
+FOV_RANGE = (40.0, 120.0)  # degrees a player may choose
+OFFSET_LIMITS = (2.0, 1.0, 1.0)  # metres the first-person camera may move: forward/back, left/right, up/down
+HOLD_SECONDS = 3.0  # the editor must refresh its "hold my vehicle" request within this time
+
+
+def parse_fov(raw):
+    try:
+        return clamp(float(raw), *FOV_RANGE)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_offset(req, current):
+    """Seat offset from a request with dx, dy, dz (missing or bad parts keep the current value)."""
+    out = list(current)
+    for i, key in enumerate(("dx", "dy", "dz")):
+        if key in req:
+            try:
+                out[i] = round(clamp(float(req[key]), -OFFSET_LIMITS[i], OFFSET_LIMITS[i]), 3)
+            except (TypeError, ValueError):
+                pass
+    return out
 
 
 def clean_name(raw, slot):
@@ -169,6 +195,9 @@ class Player:
         self.vehicle = vehicle  # key of VEHICLES
         self.view = view
         self.look = default_look(view, VEHICLES[vehicle])
+        self.fov = None  # None = the view's own field of view
+        self.offset = [0.0, 0.0, 0.0]  # seat position change of a first-person view (metres)
+        self.hold_until = 0.0  # while the view editor is open the vehicle is held still until this time
         self.look_request = None  # newest camera look from the browser (newest wins)
         self.autopilot = False
         self.control = {"throttle": 0.0, "steer": 0.0, "brake": 0.0, "hand": False, "reverse": False}
@@ -474,9 +503,9 @@ class Sim:
         bp = self.world.get_blueprint_library().find("sensor.camera.rgb")
         bp.set_attribute("image_size_x", str(self.args.width))
         bp.set_attribute("image_size_y", str(self.args.height))
-        bp.set_attribute("fov", str(VIEWS[p.view]["fov"]))
+        bp.set_attribute("fov", str(self.cam_fov(p)))
         bp.set_attribute("sensor_tick", f"{1.0 / self.args.fps:.4f}")
-        tf = camera_transform(p.view, p.look, S.vehicles[p.vehicle])
+        tf = camera_transform(p.view, p.look, S.vehicles[p.vehicle], p.offset)
         p.camera = self.world.spawn_actor(bp, tf, attach_to=p.ego, attachment_type=carla.AttachmentType.Rigid)
         p.camera.listen(lambda image, p=p: self.on_image(p, image))
 
@@ -503,28 +532,55 @@ class Sim:
         p.last_collision = (what, time.time())
 
     # ---- commands from a player's browser ----
+    def cam_fov(self, p):
+        return p.fov if p.fov is not None else VIEWS[p.view]["fov"]
+
     def set_view(self, p, name):
         p.view = name
         p.look = default_look(name, S.vehicles[p.vehicle])
+        p.fov, p.offset = None, [0.0, 0.0, 0.0]  # a view starts from its defaults
         self.make_camera(p)
 
-    def set_look(self, p, req):
-        """Turn / zoom a player's camera. req has yaw, pitch, dist; invalid parts are ignored."""
+    def parse_look(self, p, req):
+        """A clamped (yaw, pitch, dist) from a request, for p's current view; None if it is unusable."""
         try:
             yaw = float(req.get("yaw", p.look["yaw"]))
             pitch = float(req.get("pitch", p.look["pitch"]))
             dist = float(req.get("dist", p.look["dist"]))
         except (TypeError, ValueError, AttributeError):
-            return
+            return None
         if VIEWS[p.view]["mode"] == "orbit":
             yaw = (yaw + 180.0) % 360.0 - 180.0
             pitch, dist = clamp(pitch, 3.0, 90.0), clamp(dist, 3.0, 80.0)
         else:
             yaw, pitch, dist = clamp(yaw, -150.0, 150.0), clamp(pitch, -60.0, 60.0), 0.0
-        p.look = {"yaw": yaw, "pitch": pitch, "dist": dist}
+        return {"yaw": yaw, "pitch": pitch, "dist": dist}
+
+    def set_look(self, p, req):
+        """Turn / zoom / move a player's camera. req has yaw, pitch, dist (and dx, dy, dz for the seat);
+        invalid parts are ignored. The camera is not recreated, only moved."""
+        look = self.parse_look(p, req)
+        if look is None:
+            return
+        p.look = look
+        p.offset = parse_offset(req, p.offset)
         if p.camera:
             # on an attached camera this moves it relative to the car
-            p.camera.set_transform(camera_transform(p.view, p.look, S.vehicles[p.vehicle]))
+            p.camera.set_transform(camera_transform(p.view, p.look, S.vehicles[p.vehicle], p.offset))
+
+    def apply_view(self, p, req):
+        """Switch to a saved view: base view, angle, field of view and seat position in one go."""
+        view = req.get("view")
+        if view not in VIEWS:
+            return
+        p.view = view
+        p.look = default_look(view, S.vehicles[p.vehicle])
+        look = self.parse_look(p, req)
+        if look is not None:
+            p.look = look
+        p.fov = parse_fov(req.get("fov")) if req.get("fov") is not None else None
+        p.offset = parse_offset(req, [0.0, 0.0, 0.0])
+        self.make_camera(p)
 
     def handle(self, p, cmd):
         action, value = cmd.get("action"), cmd.get("value")
@@ -534,13 +590,29 @@ class Sim:
             names = list(VIEWS)
             self.set_view(p, names[(names.index(p.view) + 1) % len(names)])
         elif action == "reset_view":
-            self.set_look(p, default_look(p.view, S.vehicles[p.vehicle]))
+            self.set_view(p, p.view)  # angle, field of view and seat back to the view's defaults
+        elif action == "fov":
+            fov = parse_fov(value)
+            if fov is not None and fov != p.fov:
+                p.fov = fov
+                self.make_camera(p)  # the field of view is a camera setting, so it is recreated
+        elif action == "apply_view" and isinstance(value, dict):
+            self.apply_view(p, value)
+        elif action == "hold":  # the view editor is open: keep this vehicle still (other players play on)
+            if value:
+                p.hold_until = time.time() + HOLD_SECONDS
+                if p.autopilot:
+                    p.autopilot = False
+                    p.ego.set_autopilot(False, self.args.tm_port)
+            else:
+                p.hold_until = 0.0
         elif action == "respawn":
             self.destroy_player_actors(p)
             self.spawn_player(p)
         elif action == "vehicle" and value in S.vehicles:  # switch vehicle: a new one appears at a free spawn point
             p.vehicle = value
             p.look = default_look(p.view, S.vehicles[value])
+            p.fov, p.offset = None, [0.0, 0.0, 0.0]  # the page re-applies the saved view for this vehicle
             self.destroy_player_actors(p)
             self.spawn_player(p)
             print(f"{p.name} switched to the {S.vehicles[value]['label']}.", flush=True)
@@ -567,7 +639,9 @@ class Sim:
             return
         c = p.control
         ctl = carla.VehicleControl()
-        if time.time() - p.control_time > CONTROL_TIMEOUT:
+        if time.time() < p.hold_until:
+            ctl.brake, ctl.hand_brake = 1.0, True  # the view editor is open: stay put
+        elif time.time() - p.control_time > CONTROL_TIMEOUT:
             ctl.brake = 1.0  # nobody is steering this car: do not let it drive away
         else:
             v = p.ego.get_velocity()
@@ -603,7 +677,7 @@ class Sim:
             return []
         to_cam = np.array(cam.get_transform().get_inverse_matrix())
         w, h = self.args.width, self.args.height
-        focal = (w / 2.0) / math.tan(math.radians(VIEWS[p.view]["fov"]) / 2.0)
+        focal = (w / 2.0) / math.tan(math.radians(self.cam_fov(p)) / 2.0)
         tags = []
         for o in roster:
             if o["pid"] == p.pid:
@@ -656,6 +730,9 @@ class Sim:
             "view": p.view,
             "mode": VIEWS[p.view]["mode"],
             "look": p.look,
+            "fov": self.cam_fov(p),
+            "offset": p.offset,
+            "holding": time.time() < p.hold_until,
             "views": list(VIEWS),
             "autopilot": p.autopilot,
             "fps": p.fps,
